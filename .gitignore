@@ -1,0 +1,29 @@
+# Entornos Python y caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Binarios compilados (reconstruibles con .\build.ps1)
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.exe
+
+# Configuracion, logs y caches generados por maquina
+turbo/ark_turbo.cfg
+turbo/ark_turbo.log
+turbo/turbo_manifest.json
+turbo/theisland_closure.json
+disk_audit_report.json
+profiler/runs/
+
+# Archivos de editor / SO
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp

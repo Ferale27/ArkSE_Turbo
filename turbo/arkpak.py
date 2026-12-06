@@ -1,0 +1,239 @@
+import os
+import sys
+import struct
+import time
+from pathlib import Path
+from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
+
+ARKP_MAGIC = b"ARKP"
+ARKP_VERSION = 1
+DEFAULT_BLOCK_SIZE = 256 * 1024  # 256 KB uncompressed block size
+
+
+def fnv1a_64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def normalize_rel_path(path: Path, ark_root: Path) -> str:
+    rel = path.relative_to(ark_root).as_posix().lower()
+    return rel
+
+
+def _compress_block(args):
+    idx, raw_bytes, level = args
+    comp = zstd.compress(raw_bytes, level=level)
+    if len(comp) < len(raw_bytes):
+        return idx, comp, len(raw_bytes), 1
+    return idx, raw_bytes, len(raw_bytes), 0
+
+
+def build_arkpak_pairs(
+    pairs: list[tuple[Path, str]],
+    out_pak: Path,
+    zstd_level: int = 6,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    priority_order: dict[str, int] | None = None,
+    workers: int = 8,
+):
+    """Pack (source_path, normalized_rel_path) pairs into a modular .arkpak v1 Zstd container."""
+    t0 = time.perf_counter()
+    out_pak.parent.mkdir(parents=True, exist_ok=True)
+
+    # Sort files: profiler hot-order first if provided, then directory/name so related assets cluster!
+    items = []
+    for fp, rel in pairs:
+        if not fp.is_file():
+            continue
+        rel_l = rel.replace("\\", "/").lower().lstrip("/")
+        sz = fp.stat().st_size
+        prio = priority_order.get(rel_l, 999999999) if priority_order else 999999999
+        items.append((prio, rel_l, fp, sz))
+    items.sort(key=lambda x: (x[0], x[1]))
+
+    if not items:
+        print(f"[SKIP] No files to pack for {out_pak.name}")
+        return None
+
+    # Plan blocks: batch small (< block_size) files sequentially into solid blocks;
+    # large (>= block_size) files get dedicated aligned blocks.
+    raw_blocks = []  # list of (block_idx, bytes) -> streamed in batches to compressor
+    file_records = []  # (rel_bytes, hash64, raw_size, first_block, off_in_block)
+
+    cur_buf = bytearray()
+    cur_block_idx = 0
+
+    # We write data blocks directly while compressing in chunks of 32 blocks to keep RAM bounded!
+    HEADER_FMT = "<4sIIIQQQQQQQ"
+    HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 72 bytes
+    BLOCK_FMT = "<QIIII"  # comp_offset, comp_size, raw_size, flags, reserved (24 bytes)
+    FILE_FMT = "<QQIIII"  # hash64, raw_size, path_off, first_block, off_in_block, reserved (32 bytes)
+
+    tmp_pak = out_pak.with_suffix(".arkpak.tmp")
+    block_records = []  # (comp_offset, comp_size, raw_size, flags)
+    pending_compress = []
+    total_raw = 0
+    total_comp = 0
+
+    def flush_pending(fout, pool):
+        nonlocal total_comp
+        if not pending_compress:
+            return
+        for idx, payload, rsz, flags in pool.map(_compress_block, pending_compress):
+            off = fout.tell()
+            fout.write(payload)
+            block_records.append((off, len(payload), rsz, flags))
+            total_comp += len(payload)
+        pending_compress.clear()
+
+    with open(tmp_pak, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
+        fout.write(b"\x00" * HEADER_SIZE)
+
+        def queue_block(bdata: bytes):
+            nonlocal cur_block_idx
+            pending_compress.append((cur_block_idx, bdata, zstd_level))
+            cur_block_idx += 1
+            if len(pending_compress) >= 64:
+                flush_pending(fout, pool)
+
+        for _, rel, fp, sz in items:
+            rel_b = rel.encode("utf-8")
+            h64 = fnv1a_64(rel_b)
+            total_raw += sz
+
+            if sz == 0:
+                file_records.append((rel_b, h64, 0, 0, 0))
+                continue
+
+            if sz < block_size:
+                if len(cur_buf) + sz > block_size:
+                    queue_block(bytes(cur_buf))
+                    cur_buf.clear()
+                off_in_blk = len(cur_buf)
+                first_blk = cur_block_idx
+                cur_buf.extend(fp.read_bytes())
+                file_records.append((rel_b, h64, sz, first_blk, off_in_blk))
+            else:
+                if cur_buf:
+                    queue_block(bytes(cur_buf))
+                    cur_buf.clear()
+                first_blk = cur_block_idx
+                file_records.append((rel_b, h64, sz, first_blk, 0))
+                with open(fp, "rb") as fin:
+                    while True:
+                        chunk = fin.read(block_size)
+                        if not chunk:
+                            break
+                        queue_block(chunk)
+
+        if cur_buf:
+            queue_block(bytes(cur_buf))
+            cur_buf.clear()
+        flush_pending(fout, pool)
+
+        # Build string pool
+        str_pool = bytearray()
+        file_table_bytes = bytearray()
+        for rel_b, h64, rsz, fblk, off_blk in file_records:
+            p_off = len(str_pool)
+            str_pool.extend(rel_b)
+            str_pool.append(0)
+            file_table_bytes.extend(struct.pack(FILE_FMT, h64, rsz, p_off, fblk, off_blk, 0))
+
+        block_table_bytes = bytearray()
+        for coff, csz, rsz, flg in block_records:
+            block_table_bytes.extend(struct.pack(BLOCK_FMT, coff, csz, rsz, flg, 0))
+
+        files_offset = fout.tell()
+        fout.write(file_table_bytes)
+        blocks_offset = fout.tell()
+        fout.write(block_table_bytes)
+        strings_offset = fout.tell()
+        strings_comp = zstd.compress(bytes(str_pool), level=zstd_level)
+        fout.write(strings_comp)
+
+        fout.seek(0)
+        fout.write(struct.pack(
+            HEADER_FMT,
+            ARKP_MAGIC,
+            ARKP_VERSION,
+            block_size,
+            0,
+            len(file_records),
+            len(block_records),
+            files_offset,
+            blocks_offset,
+            strings_offset,
+            len(strings_comp),
+            len(str_pool),
+        ))
+
+    if out_pak.exists():
+        out_pak.unlink()
+    tmp_pak.rename(out_pak)
+    final_sz = out_pak.stat().st_size
+    dt = time.perf_counter() - t0
+    ratio = final_sz / total_raw if total_raw else 1.0
+    print(f"[PACKED] {out_pak.name:28s} | {len(file_records):6,d} files | {total_raw/1048576:8.1f} MB -> {final_sz/1048576:7.1f} MB (ratio={ratio:.3f}) in {dt:.1f}s")
+    return {
+        "pak": str(out_pak),
+        "files": len(file_records),
+        "blocks": len(block_records),
+        "raw_bytes": total_raw,
+        "pak_bytes": final_sz,
+    }
+
+
+def build_arkpak(
+    files: list[Path],
+    ark_root: Path,
+    out_pak: Path,
+    zstd_level: int = 6,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    priority_order: dict[str, int] | None = None,
+    workers: int = 8,
+):
+    """Pack a list of files under ark_root into a modular .arkpak v1 Zstd-compressed container."""
+    pairs = [(fp, normalize_rel_path(fp, ark_root)) for fp in files if fp.is_file()]
+    return build_arkpak_pairs(
+        pairs,
+        out_pak,
+        zstd_level=zstd_level,
+        block_size=block_size,
+        priority_order=priority_order,
+        workers=workers,
+    )
+
+
+def verify_arkpak_sample(pak_path: Path, sample_count: int = 20) -> bool:
+    """Read back header, index, and random sample files to verify integrity."""
+    with open(pak_path, "rb") as f:
+        hdr = f.read(72)
+        magic, ver, blk_sz, flags, nfiles, nblocks, f_off, b_off, s_off, s_csz, s_rsz = struct.unpack("<4sIIIQQQQQQQ", hdr)
+        assert magic == ARKP_MAGIC and ver == ARKP_VERSION, f"Bad header in {pak_path}"
+        f.seek(f_off)
+        ftab = f.read(nfiles * 32)
+        f.seek(b_off)
+        btab = f.read(nblocks * 24)
+        f.seek(s_off)
+        spool = zstd.decompress(f.read(s_csz))
+        assert len(spool) == s_rsz
+
+        step = max(1, nfiles // sample_count)
+        for i in range(0, nfiles, step):
+            h64, rsz, p_off, fblk, off_blk, _ = struct.unpack("<QQIIII", ftab[i*32:(i+1)*32])
+            end = spool.index(0, p_off)
+            path_b = spool[p_off:end]
+            assert fnv1a_64(path_b) == h64
+            if rsz > 0:
+                coff, csz, brsz, bflg, _ = struct.unpack("<QIIII", btab[fblk*24:(fblk+1)*24])
+                f.seek(coff)
+                cdata = f.read(csz)
+                raw = zstd.decompress(cdata) if bflg == 1 else cdata
+                assert len(raw) == brsz
+                assert off_blk < brsz
+    return True

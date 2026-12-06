@@ -1,0 +1,107 @@
+import os
+import shutil
+from pathlib import Path
+
+ARK_ROOT = Path(os.environ.get("ARK_ROOT", r"D:\SteamLibrary\steamapps\common\ARK"))
+CFG_DIR = ARK_ROOT / "ShooterGame" / "Saved" / "Config" / "WindowsNoEditor"
+BACKUP_DIR = Path(os.environ.get("ARK_VAULT", r"D:\ARK_Vault")) / "backup_configs"
+
+
+def backup_configs():
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("Engine.ini", "GameUserSettings.ini", "Scalability.ini"):
+        src = CFG_DIR / name
+        dst = BACKUP_DIR / name
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+
+
+def upsert_ini_section(path: Path, section: str, kv: dict[str, str]):
+    text = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+    lines = text.splitlines()
+    out = []
+    in_sec = False
+    found_sec = False
+    seen_keys = set()
+
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_sec:
+                for k, v in kv.items():
+                    if k not in seen_keys:
+                        out.append(f"{k}={v}")
+                in_sec = False
+            if s.lower() == section.lower():
+                in_sec = True
+                found_sec = True
+                seen_keys.clear()
+            out.append(line)
+        elif in_sec and "=" in s and not s.startswith(";"):
+            k = s.split("=", 1)[0].strip()
+            if k in kv:
+                out.append(f"{k}={kv[k]}")
+                seen_keys.add(k)
+            else:
+                out.append(line)
+        else:
+            out.append(line)
+
+    if in_sec:
+        for k, v in kv.items():
+            if k not in seen_keys:
+                out.append(f"{k}={v}")
+    elif not found_sec:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(section)
+        for k, v in kv.items():
+            out.append(f"{k}={v}")
+
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def apply_turbo_ini(vram_gb: int = 4, reduce_stutters: bool = True):
+    """Apply hardware-calibrated INI optimizations for faster loading & fewer freezes."""
+    backup_configs()
+    engine_ini = CFG_DIR / "Engine.ini"
+    gus_ini = CFG_DIR / "GameUserSettings.ini"
+
+    pool_mb = 2400 if vram_gb <= 4 else 4000
+    upsert_ini_section(engine_ini, "[/Script/Engine.Engine]", {
+        "AsyncLoadingTimeLimit": "50.000000",
+        "bAsyncLoadingUseFullTimeLimit": "True",
+        "PriorityAsyncLoadingExtraTime": "50.000000",
+        "TimeBetweenPurgingPendingKillObjects": "60",
+        "LevelStreamingActorsUpdateTimeLimit": "15.0",
+    })
+    upsert_ini_section(engine_ini, "[TextureStreaming]", {
+        "PoolSize": str(pool_mb),
+        "AllowStreamingLightmaps": "True",
+        "UseDynamicStreaming": "True",
+    })
+    upsert_ini_section(engine_ini, "[SystemSettings]", {
+        "r.Streaming.PoolSize": str(pool_mb),
+        "r.Streaming.LimitPoolSizeToVRAM": "1",
+        "r.Streaming.HLODStrategy": "2",
+        "r.Streaming.UseFixedPoolSize": "1",
+        "r.FinishCurrentFrame": "0",
+        "r.OneFrameThreadLag": "1",
+    })
+
+    if reduce_stutters and gus_ini.exists():
+        upsert_ini_section(gus_ini, "[/Script/ShooterGame.ShooterGameUserSettings]", {
+            "ActiveLingeringWorldTiles": "1",
+            "bDistanceFieldShadowing": "False",
+            "bUseDistanceFieldAmbientOcclusion": "False",
+            "TrueSkyQuality": "0.000000",
+        })
+    print(f"[INI] Applied TurboSlim Engine/Streaming tuning (PoolSize={pool_mb}MB, AsyncLoadingTimeLimit=50ms).")
+
+
+def restore_ini():
+    for name in ("Engine.ini", "GameUserSettings.ini", "Scalability.ini"):
+        bak = BACKUP_DIR / name
+        if bak.exists():
+            shutil.copy2(bak, CFG_DIR / name)
+    print("[INI] Restored original INI backups.")

@@ -1,0 +1,5 @@
+# Requiere Python 3.14+ (usa compression.zstd de la biblioteca estandar)
+pefile>=2024.8.26
+psutil>=7.2.2
+capstone>=5.0.9
+ziglang>=0.17.1
