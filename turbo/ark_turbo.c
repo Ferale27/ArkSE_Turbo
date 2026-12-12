@@ -264,6 +264,41 @@ static const char* g_prof_names[PROF_COUNT] = {
     "VFS_ReadFile", "VFS_DiskIO", "VFS_Zstd"
 };
 static bool            g_prof_cpu = false;
+static bool            g_sample_cpu = false;
+static wchar_t         g_sample_path[MAX_PATH] = {0};
+static HINSTANCE       g_dll_hinst = NULL;
+
+#define MAX_CPU_SAMPLES 131072
+typedef struct {
+    char     magic[8];
+    uint32_t exe_ts;
+    uint32_t exe_soi;
+    uint32_t dll_soi;
+    uint32_t count;
+    uint64_t reserved;
+} CpuSampleHdr;
+
+typedef struct {
+    uint32_t ms_since_start;
+    uint16_t loadmap_seq;
+    uint16_t flags;       // bit0=in_loadmap, bit1=vfs_recent, bit2=rip_in_dll, bit3=rip_external
+    uint32_t rip_rva;
+    uint32_t callers[5];  // up to 5 ShooterGame.exe .text RVAs scanned from top 1KB of stack
+} CpuSampleRec;
+
+static CpuSampleRec*   g_samples = NULL;
+static volatile LONG   g_sample_count = 0;
+static volatile LONG   g_sample_stop = 0;
+static volatile LONG   g_sample_dumped = 0;
+static HANDLE          g_sample_target_thread = NULL;
+static HANDLE          g_sample_thread = NULL;
+static uintptr_t       g_exe_base_addr = 0;
+static uintptr_t       g_exe_end_addr = 0;
+static uintptr_t       g_exe_text_start = 0;
+static uintptr_t       g_exe_text_end = 0;
+static uintptr_t       g_dll_base_addr = 0;
+static uintptr_t       g_dll_end_addr = 0;
+static uint32_t        g_dll_soi = 0;
 static volatile LONG64 g_prof_calls[PROF_COUNT] = {0};
 static volatile LONG64 g_prof_ticks[PROF_COUNT] = {0};
 static LONG64          g_prof_prev_calls[PROF_COUNT] = {0};
@@ -2014,9 +2049,12 @@ static void log_stats(const char* tag) {
               g_stat_zstd_bytes_in / 1048576.0, g_stat_zstd_bytes_out / 1048576.0);
 }
 
+static void stop_and_dump_cpu_samples(void);
+
 static VOID WINAPI hook_ExitProcess(UINT uExitCode) {
     InterlockedExchange(&g_prefetch_stop, 1);
     if (g_prefetch_sem) ReleaseSemaphore(g_prefetch_sem, PREFETCH_WORKERS, NULL);
+    stop_and_dump_cpu_samples();
     dump_access_log(true, false);
     log_stats("EXIT");
     orig_ExitProcess(uExitCode);
@@ -2623,7 +2661,185 @@ static void* hook_LS_GameLoadAsset(void* self, void* out_FText) {
     return orig_LS_GameLoadAsset(self, out_FText);
 }
 
+static void init_sampler_module_bounds(void) {
+    HMODULE exe = GetModuleHandleW(NULL);
+    if (exe) {
+        uint8_t* b = (uint8_t*)exe;
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)b;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(b + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                g_exe_base_addr = (uintptr_t)b;
+                g_exe_end_addr = g_exe_base_addr + nt->OptionalHeader.SizeOfImage;
+                PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+                    if (memcmp(sec[i].Name, ".text", 5) == 0) {
+                        g_exe_text_start = g_exe_base_addr + sec[i].VirtualAddress;
+                        uint32_t vsz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+                        g_exe_text_end = g_exe_text_start + vsz;
+                        break;
+                    }
+                }
+                if (!g_exe_text_start) {
+                    g_exe_text_start = g_exe_base_addr;
+                    g_exe_text_end = g_exe_end_addr;
+                }
+            }
+        }
+    }
+    if (g_dll_hinst) {
+        uint8_t* d = (uint8_t*)g_dll_hinst;
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)d;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(d + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                g_dll_base_addr = (uintptr_t)d;
+                g_dll_soi = nt->OptionalHeader.SizeOfImage;
+                g_dll_end_addr = g_dll_base_addr + g_dll_soi;
+            }
+        }
+    }
+}
+
+static DWORD WINAPI cpu_sampler_thread(LPVOID param) {
+    (void)param;
+    uint64_t stk[128];
+    __attribute__((aligned(16))) CONTEXT ctx;
+    HANDLE self_proc = GetCurrentProcess();
+    LONG64 last_vread = 0;
+    LONG last_vopen = 0;
+    uint32_t last_vfs_ms = 0;
+
+    while (!InterlockedCompareExchange(&g_sample_stop, 0, 0)) {
+        Sleep(1);
+        LONG idx = InterlockedCompareExchange(&g_sample_count, 0, 0);
+        if (idx >= MAX_CPU_SAMPLES) break;
+
+        DWORD prev_susp = SuspendThread(g_sample_target_thread);
+        if (prev_susp == (DWORD)-1) continue;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        BOOL ok = GetThreadContext(g_sample_target_thread, &ctx);
+        SIZE_T nread = 0;
+        if (ok && ctx.Rsp) {
+            ReadProcessMemory(self_proc, (LPCVOID)ctx.Rsp, stk, sizeof(stk), &nread);
+        }
+        ResumeThread(g_sample_target_thread);
+        if (!ok) continue;
+
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        uint32_t ms = (uint32_t)((double)(now.QuadPart - g_qpc_start.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart);
+
+        LONG cur_vopen = InterlockedCompareExchange(&g_open_seq_counter, 0, 0);
+        LONG64 cur_vread = InterlockedCompareExchange64(&g_stat_vread_bytes, 0, 0);
+        if (cur_vopen != last_vopen || cur_vread != last_vread) {
+            last_vopen = cur_vopen;
+            last_vread = cur_vread;
+            last_vfs_ms = ms;
+        }
+
+        uint16_t flags = 0;
+        if (InterlockedCompareExchange(&g_ls_in_loadmap, 0, 0)) flags |= 0x0001U;
+        if (ms - last_vfs_ms <= 2500U) flags |= 0x0002U;
+
+        uint32_t rip_rva = 0xFFFFFFFFU;
+        uintptr_t rip = (uintptr_t)ctx.Rip;
+        if (rip >= g_exe_base_addr && rip < g_exe_end_addr) {
+            rip_rva = (uint32_t)(rip - g_exe_base_addr);
+        } else if (rip >= g_dll_base_addr && rip < g_dll_end_addr) {
+            rip_rva = (uint32_t)(rip - g_dll_base_addr);
+            flags |= 0x0004U;
+        } else {
+            flags |= 0x0008U;
+        }
+
+        CpuSampleRec* rec = &g_samples[idx];
+        rec->ms_since_start = ms;
+        rec->loadmap_seq = (uint16_t)InterlockedCompareExchange(&g_ls_loadmap_count, 0, 0);
+        rec->flags = flags;
+        rec->rip_rva = rip_rva;
+        rec->callers[0] = rec->callers[1] = rec->callers[2] = rec->callers[3] = rec->callers[4] = 0;
+
+        uint32_t nc = 0;
+        size_t nq = nread / sizeof(uint64_t);
+        for (size_t i = 0; i < nq && nc < 5; i++) {
+            uintptr_t a = (uintptr_t)stk[i];
+            if (a >= g_exe_text_start && a < g_exe_text_end) {
+                uint32_t rva = (uint32_t)(a - g_exe_base_addr);
+                if (rva == rip_rva) continue;
+                bool dup = false;
+                for (uint32_t j = 0; j < nc; j++) {
+                    if (rec->callers[j] == rva) { dup = true; break; }
+                }
+                if (!dup) rec->callers[nc++] = rva;
+            }
+        }
+        InterlockedIncrement(&g_sample_count);
+    }
+    return 0;
+}
+
+static void start_cpu_sampler_on_game_thread(void) {
+    if (!g_sample_cpu || g_sample_thread) return;
+    if (!g_samples) {
+        g_samples = (CpuSampleRec*)VirtualAlloc(NULL, MAX_CPU_SAMPLES * sizeof(CpuSampleRec),
+                                                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!g_samples) return;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                         &g_sample_target_thread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0)) {
+        return;
+    }
+    InterlockedExchange(&g_sample_stop, 0);
+    g_sample_thread = CreateThread(NULL, 65536, cpu_sampler_thread, NULL, 0, NULL);
+    if (g_sample_thread) {
+        SetThreadPriority(g_sample_thread, THREAD_PRIORITY_HIGHEST);
+        write_log("[SAMPLER] 1 kHz GameThread CPU sampler started (tid=%lu, text=0x%llx..0x%llx)\n",
+                  (unsigned long)GetCurrentThreadId(),
+                  (unsigned long long)(g_exe_text_start - g_exe_base_addr),
+                  (unsigned long long)(g_exe_text_end - g_exe_base_addr));
+    }
+}
+
+static void stop_and_dump_cpu_samples(void) {
+    if (!g_sample_cpu || !g_samples) return;
+    if (InterlockedCompareExchange(&g_sample_dumped, 1, 0) != 0) return;
+    InterlockedExchange(&g_sample_stop, 1);
+    if (g_sample_thread) {
+        WaitForSingleObject(g_sample_thread, 250);
+        CloseHandle(g_sample_thread);
+        g_sample_thread = NULL;
+    }
+    if (g_sample_target_thread) {
+        CloseHandle(g_sample_target_thread);
+        g_sample_target_thread = NULL;
+    }
+    uint32_t cnt = (uint32_t)InterlockedCompareExchange(&g_sample_count, 0, 0);
+    if (cnt == 0 || !g_sample_path[0]) return;
+    HANDLE hf = CreateFileW(g_sample_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    CpuSampleHdr hdr;
+    memcpy(hdr.magic, "ARKSMP01", 8);
+    hdr.exe_ts = g_cur_exe_ts;
+    hdr.exe_soi = g_cur_exe_soi;
+    hdr.dll_soi = g_dll_soi;
+    hdr.count = cnt;
+    hdr.reserved = 0;
+    DWORD bw = 0;
+    WriteFile(hf, &hdr, sizeof(hdr), &bw, NULL);
+    WriteFile(hf, g_samples, cnt * (DWORD)sizeof(CpuSampleRec), &bw, NULL);
+    CloseHandle(hf);
+    write_log("[SAMPLER] Dumped %u CPU samples -> %S\n", cnt, g_sample_path);
+}
+
+static void log_fname_stats(void);
+
 static uint8_t hook_LoadMap(void* self, void* wc, void* url, void* pend, void* err) {
+    if (g_sample_cpu && !g_sample_thread && !g_sample_dumped) {
+        start_cpu_sampler_on_game_thread();
+    }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     LONG lm_num = InterlockedIncrement(&g_ls_loadmap_count);
@@ -2664,10 +2880,273 @@ static uint8_t hook_LoadMap(void* self, void* wc, void* url, void* pend, void* e
 
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart;
     write_log("[UE4] UEngine::LoadMap END (%.2f s, ok=%u)\n", ms / 1000.0, (unsigned)r);
+    log_fname_stats();
     log_stats("LoadMap_END");
     log_prof_window("DURING_LOADMAP");
     dump_access_log(false, false);
+    if (g_sample_cpu && lm_num >= 2) {
+        stop_and_dump_cpu_samples();
+    }
     return r;
+}
+
+// ============================================================================
+// Phase A CPU Fast-Paths: MSVCR120 Lock-Free ASCII IAT, Stristr_W, FName O(1)
+// ============================================================================
+typedef int (__cdecl *PFN_toupper)(int);
+typedef int (__cdecl *PFN_tolower)(int);
+typedef wint_t (__cdecl *PFN_towupper)(wint_t);
+typedef wint_t (__cdecl *PFN_towlower)(wint_t);
+typedef int (__cdecl *PFN_stricmp)(const char*, const char*);
+typedef int (__cdecl *PFN_strnicmp)(const char*, const char*, size_t);
+typedef int (__cdecl *PFN_wcsnicmp)(const wchar_t*, const wchar_t*, size_t);
+typedef wchar_t* (__cdecl *PFN_wcsncpy)(wchar_t*, const wchar_t*, size_t);
+
+static PFN_toupper  orig_crt_toupper  = NULL;
+static PFN_tolower  orig_crt_tolower  = NULL;
+static PFN_towupper orig_crt_towupper = NULL;
+static PFN_towlower orig_crt_towlower = NULL;
+static PFN_stricmp  orig_crt_stricmp  = NULL;
+static PFN_strnicmp orig_crt_strnicmp = NULL;
+static PFN_wcsnicmp orig_crt_wcsnicmp = NULL;
+static PFN_wcsncpy  orig_crt_wcsncpy  = NULL;
+static int          g_msvcr_patched   = 0;
+
+static int __cdecl hook_crt_toupper(int c) {
+    if ((unsigned)c < 128U) return (c >= 'a' && c <= 'z') ? (c - 32) : c;
+    return orig_crt_toupper(c);
+}
+
+static int __cdecl hook_crt_tolower(int c) {
+    if ((unsigned)c < 128U) return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+    return orig_crt_tolower(c);
+}
+
+static wint_t __cdecl hook_crt_towupper(wint_t c) {
+    if (c < 128U) return (c >= L'a' && c <= L'z') ? (wint_t)(c - 32) : c;
+    return orig_crt_towupper(c);
+}
+
+static wint_t __cdecl hook_crt_towlower(wint_t c) {
+    if (c < 128U) return (c >= L'A' && c <= L'Z') ? (wint_t)(c + 32) : c;
+    return orig_crt_towlower(c);
+}
+
+static int __cdecl hook_crt_stricmp(const char* a, const char* b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if ((ca | cb) >= 0x80U) return orig_crt_stricmp(a, b);
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == 0) return 0;
+        a++; b++;
+    }
+}
+
+static int __cdecl hook_crt_strnicmp(const char* a, const char* b, size_t n) {
+    while (n > 0) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if ((ca | cb) >= 0x80U) return orig_crt_strnicmp(a, b, n);
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == 0) return 0;
+        a++; b++; n--;
+    }
+    return 0;
+}
+
+static int __cdecl hook_crt_wcsnicmp(const wchar_t* a, const wchar_t* b, size_t n) {
+    while (n > 0) {
+        uint16_t ca = (uint16_t)*a;
+        uint16_t cb = (uint16_t)*b;
+        if ((ca | cb) >= 0x80U) return orig_crt_wcsnicmp(a, b, n);
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == 0) return 0;
+        a++; b++; n--;
+    }
+    return 0;
+}
+
+static wchar_t* __cdecl hook_crt_wcsncpy(wchar_t* dst, const wchar_t* src, size_t count) {
+    wchar_t* d = dst;
+    while (count > 0) {
+        wchar_t ch = *src;
+        if (!ch) {
+            memset(d, 0, count * sizeof(wchar_t));
+            break;
+        }
+        *d++ = ch;
+        src++;
+        count--;
+    }
+    return dst;
+}
+
+// Direct hook for TCString<wchar_t>::Stristr (eliminates per-char MSVCR120!towupper + _wcsnicmp)
+typedef const wchar_t* (*PFN_StristrW)(const wchar_t* str, const wchar_t* find);
+static PFN_StristrW orig_StristrW = NULL;
+
+static const wchar_t* hook_StristrW(const wchar_t* str, const wchar_t* find) {
+    if (!str) return NULL;
+    if (!find || !*find) return orig_StristrW(str, find);
+    uint16_t find_lo[256];
+    size_t flen = 0;
+    for (; ; flen++) {
+        uint16_t fc = (uint16_t)find[flen];
+        if (fc == 0) break;
+        if (fc >= 0x80U || flen >= 256) return orig_StristrW(str, find);
+        if (fc >= 'A' && fc <= 'Z') fc += 32;
+        find_lo[flen] = fc;
+    }
+    uint16_t f0_lo = find_lo[0];
+    uint16_t f0_hi = (f0_lo >= 'a' && f0_lo <= 'z') ? (uint16_t)(f0_lo - 32) : f0_lo;
+    const wchar_t* p = str;
+    for (;;) {
+        uint16_t c = (uint16_t)*p;
+        if (c == 0) return NULL;
+        if (c >= 0x80U) return orig_StristrW(p, find);
+        if (c == f0_lo || c == f0_hi) {
+            size_t k = 1;
+            for (; k < flen; k++) {
+                uint16_t sc = (uint16_t)p[k];
+                if (sc >= 0x80U) return orig_StristrW(p, find);
+                if (sc >= 'A' && sc <= 'Z') sc += 32;
+                if (sc != find_lo[k]) break;
+            }
+            if (k == flen) return p;
+        }
+        p++;
+    }
+}
+
+// Lock-free O(1) read hash table accelerating FName::InitInternal_FindOrAddNameEntry<char>
+// (UE 4.5 FName::NameHash has only 4,096 buckets for >500k FNames)
+typedef struct UE4FNameEntry {
+    int32_t Index;                  // +0x00: bit 0 = bIsWide, (Index >> 1) = NameIndex
+    uint32_t _pad;                  // +0x04
+    struct UE4FNameEntry* HashNext; // +0x08
+    char AnsiName[1];               // +0x10: NUL-terminated ANSI name
+} UE4FNameEntry;
+
+#define FNAME_HT_CAP      (1U << 20)
+#define FNAME_HT_MASK     (FNAME_HT_CAP - 1U)
+#define FNAME_HT_MAX_FILL 750000U
+
+typedef struct {
+    uint64_t       hash;
+    UE4FNameEntry* entry;
+} FNameFastSlot;
+
+typedef uint8_t (*PFN_FNameInitAnsi)(const char* in_name, int32_t find_type, uint64_t r8_unused, int32_t* out_index);
+typedef void*   (*PFN_FNameGetNames)(void);
+
+static PFN_FNameInitAnsi orig_FNameInitAnsi = NULL;
+static PFN_FNameGetNames pfn_FNameGetNames  = NULL;
+static FNameFastSlot*    g_fname_ht         = NULL;
+static SRWLOCK           g_fname_lock       = SRWLOCK_INIT;
+static uint32_t          g_fname_ht_count   = 0;
+static uint64_t          g_stat_fname_hit   = 0;
+static uint64_t          g_stat_fname_miss  = 0;
+
+static inline uint64_t hash_ascii_ci(const char* s, bool* has_non_ascii) {
+    uint64_t h = 14695981039346656037ULL;
+    while (*s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 0x80U) { *has_non_ascii = true; return 0; }
+        if (c >= 'A' && c <= 'Z') c += 32;
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static inline bool ascii_ieq(const char* a, const char* b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca != cb) {
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb) return false;
+        }
+        if (ca == 0) return true;
+    }
+}
+
+static uint8_t hook_FNameInitAnsi(const char* in_name, int32_t find_type, uint64_t r8_unused, int32_t* out_index) {
+    if (!in_name || !out_index || *out_index >= 0 || find_type == 2 || !g_fname_ht || !pfn_FNameGetNames) {
+        return orig_FNameInitAnsi(in_name, find_type, r8_unused, out_index);
+    }
+    bool non_ascii = false;
+    uint64_t h = hash_ascii_ci(in_name, &non_ascii);
+    if (non_ascii) {
+        return orig_FNameInitAnsi(in_name, find_type, r8_unused, out_index);
+    }
+
+    // Wait-free O(1) probe (x86-64 TSO: writer stores hash before InterlockedExchangePointer on entry)
+    uint32_t slot = (uint32_t)h & FNAME_HT_MASK;
+    for (;;) {
+        UE4FNameEntry* ent = *(UE4FNameEntry* volatile*)&g_fname_ht[slot].entry;
+        if (!ent) break;
+        __asm__ volatile("" ::: "memory");
+        if (g_fname_ht[slot].hash == h && ascii_ieq(ent->AnsiName, in_name)) {
+            *out_index = ent->Index >> 1;
+            g_stat_fname_hit++;
+            return 1;
+        }
+        slot = (slot + 1U) & FNAME_HT_MASK;
+    }
+
+    uint8_t ok = orig_FNameInitAnsi(in_name, find_type, r8_unused, out_index);
+    g_stat_fname_miss++;
+    if (ok && *out_index >= 0 && g_fname_ht_count < FNAME_HT_MAX_FILL) {
+        void* names = pfn_FNameGetNames();
+        if (names) {
+            int32_t n_idx = *out_index;
+            int32_t num_elems = *(int32_t*)((uint8_t*)names + 0x800);
+            if (n_idx < num_elems) {
+                uint32_t chunk = (uint32_t)n_idx >> 14;
+                uint32_t within = (uint32_t)n_idx & 0x3FFFU;
+                UE4FNameEntry** chunk_arr = ((UE4FNameEntry***)names)[chunk];
+                UE4FNameEntry* ent = chunk_arr ? chunk_arr[within] : NULL;
+                if (ent && (ent->Index & 1) == 0 && (ent->Index >> 1) == n_idx) {
+                    AcquireSRWLockExclusive(&g_fname_lock);
+                    if (g_fname_ht_count < FNAME_HT_MAX_FILL) {
+                        uint32_t wslot = (uint32_t)h & FNAME_HT_MASK;
+                        for (;;) {
+                            UE4FNameEntry* cur = g_fname_ht[wslot].entry;
+                            if (!cur) {
+                                g_fname_ht[wslot].hash = h;
+                                InterlockedExchangePointer((PVOID volatile*)&g_fname_ht[wslot].entry, ent);
+                                g_fname_ht_count++;
+                                break;
+                            }
+                            if (cur == ent || (g_fname_ht[wslot].hash == h && ascii_ieq(cur->AnsiName, ent->AnsiName))) {
+                                break;
+                            }
+                            wslot = (wslot + 1U) & FNAME_HT_MASK;
+                        }
+                    }
+                    ReleaseSRWLockExclusive(&g_fname_lock);
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+static void log_fname_stats(void) {
+    if (orig_FNameInitAnsi) {
+        write_log("[FNAME_O1] hits=%llu misses=%llu unique=%u/%u\n",
+                  (unsigned long long)g_stat_fname_hit, (unsigned long long)g_stat_fname_miss,
+                  (unsigned)g_fname_ht_count, (unsigned)FNAME_HT_CAP);
+    }
 }
 
 static void patch_iat(HMODULE mod) {
@@ -2682,7 +3161,9 @@ static void patch_iat(HMODULE mod) {
 
     for (; imp->Name; imp++) {
         const char* dll = (const char*)(base + imp->Name);
-        if (_stricmp(dll, "KERNEL32.dll") != 0) continue;
+        bool is_k32 = (_stricmp(dll, "KERNEL32.dll") == 0);
+        bool is_crt = (_stricmp(dll, "MSVCR120.dll") == 0);
+        if (!is_k32 && !is_crt) continue;
         PIMAGE_THUNK_DATA oft = (PIMAGE_THUNK_DATA)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
         PIMAGE_THUNK_DATA ft  = (PIMAGE_THUNK_DATA)(base + imp->FirstThunk);
         for (; oft->u1.AddressOfData; oft++, ft++) {
@@ -2691,23 +3172,34 @@ static void patch_iat(HMODULE mod) {
             void* rep = NULL;
             void** orig = NULL;
 
-            if      (strcmp(fn, "CreateFileW") == 0)                { rep = (void*)hook_CreateFileW;                orig = (void**)&orig_CreateFileW; }
-            else if (strcmp(fn, "CreateFileA") == 0)                { rep = (void*)hook_CreateFileA;                orig = (void**)&orig_CreateFileA; }
-            else if (strcmp(fn, "ReadFile") == 0)                   { rep = (void*)hook_ReadFile;                   orig = (void**)&orig_ReadFile; }
-            else if (strcmp(fn, "CloseHandle") == 0)                { rep = (void*)hook_CloseHandle;                orig = (void**)&orig_CloseHandle; }
-            else if (strcmp(fn, "SetFilePointer") == 0)             { rep = (void*)hook_SetFilePointer;             orig = (void**)&orig_SetFilePointer; }
-            else if (strcmp(fn, "SetFilePointerEx") == 0)           { rep = (void*)hook_SetFilePointerEx;           orig = (void**)&orig_SetFilePointerEx; }
-            else if (strcmp(fn, "GetFileSize") == 0)                { rep = (void*)hook_GetFileSize;                orig = (void**)&orig_GetFileSize; }
-            else if (strcmp(fn, "GetFileSizeEx") == 0)              { rep = (void*)hook_GetFileSizeEx;              orig = (void**)&orig_GetFileSizeEx; }
-            else if (strcmp(fn, "GetFileInformationByHandle") == 0) { rep = (void*)hook_GetFileInformationByHandle; orig = (void**)&orig_GetFileInformationByHandle; }
-            else if (strcmp(fn, "GetFileType") == 0)                { rep = (void*)hook_GetFileType;                orig = (void**)&orig_GetFileType; }
-            else if (strcmp(fn, "GetFileAttributesExW") == 0)       { rep = (void*)hook_GetFileAttributesExW;       orig = (void**)&orig_GetFileAttributesExW; }
-            else if (strcmp(fn, "GetFileAttributesW") == 0)         { rep = (void*)hook_GetFileAttributesW;         orig = (void**)&orig_GetFileAttributesW; }
-            else if (strcmp(fn, "FindFirstFileW") == 0)             { rep = (void*)hook_FindFirstFileW;             orig = (void**)&orig_FindFirstFileW; }
-            else if (strcmp(fn, "FindFirstFileExW") == 0)           { rep = (void*)hook_FindFirstFileExW;           orig = (void**)&orig_FindFirstFileExW; }
-            else if (strcmp(fn, "FindNextFileW") == 0)              { rep = (void*)hook_FindNextFileW;              orig = (void**)&orig_FindNextFileW; }
-            else if (strcmp(fn, "FindClose") == 0)                  { rep = (void*)hook_FindClose;                  orig = (void**)&orig_FindClose; }
-            else if (strcmp(fn, "ExitProcess") == 0)                { rep = (void*)hook_ExitProcess;                orig = (void**)&orig_ExitProcess; }
+            if (is_k32) {
+                if      (strcmp(fn, "CreateFileW") == 0)                { rep = (void*)hook_CreateFileW;                orig = (void**)&orig_CreateFileW; }
+                else if (strcmp(fn, "CreateFileA") == 0)                { rep = (void*)hook_CreateFileA;                orig = (void**)&orig_CreateFileA; }
+                else if (strcmp(fn, "ReadFile") == 0)                   { rep = (void*)hook_ReadFile;                   orig = (void**)&orig_ReadFile; }
+                else if (strcmp(fn, "CloseHandle") == 0)                { rep = (void*)hook_CloseHandle;                orig = (void**)&orig_CloseHandle; }
+                else if (strcmp(fn, "SetFilePointer") == 0)             { rep = (void*)hook_SetFilePointer;             orig = (void**)&orig_SetFilePointer; }
+                else if (strcmp(fn, "SetFilePointerEx") == 0)           { rep = (void*)hook_SetFilePointerEx;           orig = (void**)&orig_SetFilePointerEx; }
+                else if (strcmp(fn, "GetFileSize") == 0)                { rep = (void*)hook_GetFileSize;                orig = (void**)&orig_GetFileSize; }
+                else if (strcmp(fn, "GetFileSizeEx") == 0)              { rep = (void*)hook_GetFileSizeEx;              orig = (void**)&orig_GetFileSizeEx; }
+                else if (strcmp(fn, "GetFileInformationByHandle") == 0) { rep = (void*)hook_GetFileInformationByHandle; orig = (void**)&orig_GetFileInformationByHandle; }
+                else if (strcmp(fn, "GetFileType") == 0)                { rep = (void*)hook_GetFileType;                orig = (void**)&orig_GetFileType; }
+                else if (strcmp(fn, "GetFileAttributesExW") == 0)       { rep = (void*)hook_GetFileAttributesExW;       orig = (void**)&orig_GetFileAttributesExW; }
+                else if (strcmp(fn, "GetFileAttributesW") == 0)         { rep = (void*)hook_GetFileAttributesW;         orig = (void**)&orig_GetFileAttributesW; }
+                else if (strcmp(fn, "FindFirstFileW") == 0)             { rep = (void*)hook_FindFirstFileW;             orig = (void**)&orig_FindFirstFileW; }
+                else if (strcmp(fn, "FindFirstFileExW") == 0)           { rep = (void*)hook_FindFirstFileExW;           orig = (void**)&orig_FindFirstFileExW; }
+                else if (strcmp(fn, "FindNextFileW") == 0)              { rep = (void*)hook_FindNextFileW;              orig = (void**)&orig_FindNextFileW; }
+                else if (strcmp(fn, "FindClose") == 0)                  { rep = (void*)hook_FindClose;                  orig = (void**)&orig_FindClose; }
+                else if (strcmp(fn, "ExitProcess") == 0)                { rep = (void*)hook_ExitProcess;                orig = (void**)&orig_ExitProcess; }
+            } else if (is_crt) {
+                if      (strcmp(fn, "toupper") == 0)   { rep = (void*)hook_crt_toupper;  orig = (void**)&orig_crt_toupper; }
+                else if (strcmp(fn, "tolower") == 0)   { rep = (void*)hook_crt_tolower;  orig = (void**)&orig_crt_tolower; }
+                else if (strcmp(fn, "towupper") == 0)  { rep = (void*)hook_crt_towupper; orig = (void**)&orig_crt_towupper; }
+                else if (strcmp(fn, "towlower") == 0)  { rep = (void*)hook_crt_towlower; orig = (void**)&orig_crt_towlower; }
+                else if (strcmp(fn, "_stricmp") == 0)  { rep = (void*)hook_crt_stricmp;  orig = (void**)&orig_crt_stricmp; }
+                else if (strcmp(fn, "_strnicmp") == 0) { rep = (void*)hook_crt_strnicmp; orig = (void**)&orig_crt_strnicmp; }
+                else if (strcmp(fn, "_wcsnicmp") == 0) { rep = (void*)hook_crt_wcsnicmp; orig = (void**)&orig_crt_wcsnicmp; }
+                else if (strcmp(fn, "wcsncpy") == 0)   { rep = (void*)hook_crt_wcsncpy;  orig = (void**)&orig_crt_wcsncpy; }
+            }
 
             if (rep && orig) {
                 DWORD op = 0;
@@ -2715,6 +3207,7 @@ static void patch_iat(HMODULE mod) {
                     if (!*orig) *orig = (void*)(uintptr_t)ft->u1.Function;
                     ft->u1.Function = (ULONG_PTR)rep;
                     VirtualProtect(&ft->u1.Function, sizeof(ULONG_PTR), op, &op);
+                    if (is_crt) g_msvcr_patched++;
                 }
             }
         }
@@ -2748,6 +3241,9 @@ static void load_config(const wchar_t* cfg_path) {
     PFN_WCharAddUninit  pending_wchar_add = NULL;
     void*  pending_bar_w1 = NULL;
     void*  pending_bar_w2 = NULL;
+    void*  pending_stristr_tgt = NULL; size_t pending_stristr_st = 0;
+    void*  pending_fname_ansi_tgt = NULL; size_t pending_fname_ansi_st = 0;
+    PFN_FNameGetNames pending_fname_getnames = NULL;
 
     typedef struct { char name[32]; void* tgt; size_t stolen; } PendingProf;
     PendingProf pending_profs[16];
@@ -2780,6 +3276,10 @@ static void load_config(const wchar_t* cfg_path) {
             g_prefetch_enabled = (atoi(line + 9) != 0);
         } else if (strncmp(line, "PROF_CPU=", 9) == 0) {
             g_prof_cpu = (atoi(line + 9) != 0);
+        } else if (strncmp(line, "SAMPLE_CPU=", 11) == 0) {
+            g_sample_cpu = (atoi(line + 11) != 0);
+        } else if (strncmp(line, "SAMPLE_PATH=", 12) == 0) {
+            MultiByteToWideChar(CP_UTF8, 0, line + 12, -1, g_sample_path, MAX_PATH);
         } else if (strncmp(line, "DEBUG_LOG=", 10) == 0) {
             g_debug_log = (atoi(line + 10) != 0);
         } else if (strncmp(line, "CACHE_MB=", 9) == 0) {
@@ -2814,6 +3314,9 @@ static void load_config(const wchar_t* cfg_path) {
                 else if (strcmp(name, "TArray_WCharAdd") == 0)  { pending_wchar_add = (PFN_WCharAddUninit)target; }
                 else if (strcmp(name, "LS_BarWidth1") == 0)     { pending_bar_w1 = target; }
                 else if (strcmp(name, "LS_BarWidth2") == 0)     { pending_bar_w2 = target; }
+                else if (strcmp(name, "Stristr_W") == 0)        { pending_stristr_tgt = target; pending_stristr_st = stolen; }
+                else if (strcmp(name, "FName_InitAnsi") == 0)   { pending_fname_ansi_tgt = target; pending_fname_ansi_st = stolen; }
+                else if (strcmp(name, "FName_GetNames") == 0)   { pending_fname_getnames = (PFN_FNameGetNames)target; }
             }
         } else if (strncmp(line, "PROF_HOOK=", 10) == 0 && pending_prof_cnt < 16) {
             char* p1 = strchr(line + 10, '|');
@@ -2869,6 +3372,17 @@ static void load_config(const wchar_t* cfg_path) {
             }
         }
     }
+    if (pending_stristr_tgt && pending_stristr_st >= 14) {
+        orig_StristrW = (PFN_StristrW)install_trampoline(pending_stristr_tgt, hook_StristrW, pending_stristr_st);
+    }
+    if (pending_fname_ansi_tgt && pending_fname_ansi_st >= 14 && pending_fname_getnames) {
+        g_fname_ht = (FNameFastSlot*)VirtualAlloc(NULL, FNAME_HT_CAP * sizeof(FNameFastSlot),
+                                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (g_fname_ht) {
+            pfn_FNameGetNames = pending_fname_getnames;
+            orig_FNameInitAnsi = (PFN_FNameInitAnsi)install_trampoline(pending_fname_ansi_tgt, hook_FNameInitAnsi, pending_fname_ansi_st);
+        }
+    }
     if (g_prof_cpu) {
         for (int i = 0; i < pending_prof_cnt; i++) {
             const char* n = pending_profs[i].name;
@@ -2894,14 +3408,15 @@ static void load_config(const wchar_t* cfg_path) {
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
-    (void)hinstDLL;
     if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_dll_hinst = hinstDLL;
         g_tls_decomp = TlsAlloc();
         g_tls_prof = TlsAlloc();
         InitializeCriticalSection(&g_gobj_cs);
         QueryPerformanceFrequency(&g_qpc_freq);
         QueryPerformanceCounter(&g_qpc_start);
         GetCurrentDirectoryW(MAX_PATH, g_cwd_w);
+        init_sampler_module_bounds();
 
         wchar_t cfg[MAX_PATH] = {0};
         if (GetEnvironmentVariableW(L"ARK_TURBO_CFG", cfg, MAX_PATH) == 0) {
@@ -2924,6 +3439,13 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         load_guided_prefetch_sequence();
         if (g_vfs_strict && g_ark_root_w[0]) init_physical_snapshot();
         patch_iat(GetModuleHandleW(NULL));
+        if (g_msvcr_patched > 0 || orig_StristrW || orig_FNameInitAnsi) {
+            write_log("[HOOK] CPU Fast-Paths: MSVCR120_IAT=%d Stristr_W=%s FName_O1=%s (slots=%u)\n",
+                      g_msvcr_patched,
+                      orig_StristrW ? "ON" : "OFF",
+                      orig_FNameInitAnsi ? "ON" : "OFF",
+                      orig_FNameInitAnsi ? (unsigned)FNAME_HT_CAP : 0U);
+        }
     } else if (fdwReason == DLL_THREAD_DETACH) {
         free_thread_decomp_state();
         free_tls_prof_depth();

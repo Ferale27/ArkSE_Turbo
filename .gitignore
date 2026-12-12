@@ -16,6 +16,7 @@ __pycache__/
 turbo/ark_turbo.cfg
 turbo/ark_turbo_prof.cfg
 turbo/ark_turbo.log
+turbo/cpu_samples.bin
 turbo/vfs_accessed.txt
 turbo/turbo_manifest.json
 turbo/theisland_closure.json

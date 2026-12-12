@@ -239,6 +239,9 @@ def resolve_ue4_turbo_hooks(exe_path: Path, pdb_dir: Path) -> list[tuple[str, in
             ("LS_GameLoadAsset", b"SShooterGameLoadingScreen::GetLoadAsset", True),
             ("FText_FromString", b"FText::FromString", False),
             ("TArray_WCharAdd", b"TArray<wchar_t,TSizedDefaultAllocator<32> >::AddUninitialized", False),
+            ("Stristr_W", b"TCString<wchar_t>::Stristr", True),
+            ("FName_InitAnsi", b"FName::InitInternal_FindOrAddNameEntry<char>", True),
+            ("FName_GetNames", b"FName::GetNames", False),
         ]
         for key, sym, need_steal in ls_targets:
             si = SYMBOL_INFO()

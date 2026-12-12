@@ -579,18 +579,23 @@ def _sync_hooks_if_exe_updated():
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
     saved_sig = manifest.get("exe_sig")
     if saved_sig and len(saved_sig) == 2 and (int(saved_sig[0]), int(saved_sig[1])) == cur_sig:
-        # Ensure EXE_SIG, ACCESS_LOG, and latest loading screen hooks are present in ark_turbo.cfg
+        # Ensure EXE_SIG, ACCESS_LOG, loading screen, and CPU fast-path hooks are present in ark_turbo.cfg
         cfg_txt = CFG_PATH.read_text(encoding="utf-8", errors="ignore") if CFG_PATH.exists() else ""
-        has_ls = ("LS_BaseProgress" in cfg_txt) and ("LS_BarWidth1" in cfg_txt)
-        if not has_ls:
+        has_latest_hooks = (
+            ("LS_BaseProgress" in cfg_txt)
+            and ("LS_BarWidth1" in cfg_txt)
+            and ("Stristr_W" in cfg_txt)
+            and ("FName_InitAnsi" in cfg_txt)
+        )
+        if not has_latest_hooks:
             new_rvas = resolve_ue4_hook_rvas()
             if new_rvas:
                 manifest["hook_rvas"] = new_rvas
                 MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        if "EXE_SIG=" not in cfg_txt or "ACCESS_LOG=" not in cfg_txt or not has_ls:
+        if "EXE_SIG=" not in cfg_txt or "ACCESS_LOG=" not in cfg_txt or not has_latest_hooks:
             active_paks = [Path(v["pak"]) for v in manifest.get("modules", {}).values() if v.get("active") and v.get("pak")]
             hook_rvas = [tuple(x) for x in manifest.get("hook_rvas", [])]
-            write_turbo_cfg(active_paks, hook_rvas, cache_mb=int(manifest.get("cache_mb", 384)), exe_sig=cur_sig)
+            write_turbo_cfg(active_paks, hook_rvas, cache_mb=int(manifest.get("cache_mb", default_cache_mb_for_hw())), exe_sig=cur_sig)
         return
 
     print(f"[INFO] Verificando firma PE de ShooterGame.exe (0x{cur_sig[0]:08x}|0x{cur_sig[1]:08x})...")
@@ -621,6 +626,7 @@ def cmd_launch(
     low_memory: bool | None = None,
     no_sky: bool | None = None,
     profile_cpu: bool = False,
+    sample_cpu: bool = False,
 ):
     if not DLL_PATH.exists():
         raise FileNotFoundError(f"Missing {DLL_PATH}")
@@ -629,20 +635,26 @@ def cmd_launch(
     _sync_hooks_if_exe_updated()
 
     cfg_to_use = CFG_PATH
-    if profile_cpu:
-        pdb_dir = ARK_BIN if PDB_PATH.exists() else (VAULT_ROOT / "dev")
-        if not (pdb_dir / "ShooterGame.pdb").exists():
-            raise FileNotFoundError(f"Missing ShooterGame.pdb in {pdb_dir} for --profile-cpu")
-        print("[PROF] Resolving 14 UE4 CPU profiler hooks from ShooterGame.pdb...")
-        prof_hooks = resolve_prof_cpu_hooks(EXE_PATH, pdb_dir)
+    if profile_cpu or sample_cpu:
         prof_cfg = TURBO_DIR / "ark_turbo_prof.cfg"
         base_lines = CFG_PATH.read_text(encoding="utf-8").splitlines()
-        base_lines.append("PROF_CPU=1")
-        for key, rva, stolen in prof_hooks:
-            base_lines.append(f"PROF_HOOK={key}|0x{rva:x}|{stolen}")
+        if profile_cpu:
+            pdb_dir = ARK_BIN if PDB_PATH.exists() else (VAULT_ROOT / "dev")
+            if not (pdb_dir / "ShooterGame.pdb").exists():
+                raise FileNotFoundError(f"Missing ShooterGame.pdb in {pdb_dir} for --profile-cpu")
+            print("[PROF] Resolving 14 UE4 CPU profiler hooks from ShooterGame.pdb...")
+            prof_hooks = resolve_prof_cpu_hooks(EXE_PATH, pdb_dir)
+            base_lines.append("PROF_CPU=1")
+            for key, rva, stolen in prof_hooks:
+                base_lines.append(f"PROF_HOOK={key}|0x{rva:x}|{stolen}")
+            print(f"[PROF] Resolved {len(prof_hooks)} CPU hooks -> {prof_cfg.name}")
+        if sample_cpu:
+            sample_out = TURBO_DIR / "cpu_samples.bin"
+            base_lines.append("SAMPLE_CPU=1")
+            base_lines.append(f"SAMPLE_PATH={sample_out}")
+            print(f"[SAMPLER] 1 kHz zero-hook CPU sampler enabled -> {sample_out.name}")
         prof_cfg.write_text("\n".join(base_lines) + "\n", encoding="utf-8")
         cfg_to_use = prof_cfg
-        print(f"[PROF] Resolved {len(prof_hooks)} CPU hooks -> {prof_cfg.name}")
 
     base_args = _default_launch_flags()
     if low_memory is True and "-lowmemory" not in base_args:
@@ -936,6 +948,7 @@ if __name__ == "__main__":
     p_launch.add_argument("--nomansky", dest="no_sky", action="store_true", default=None, help="Force -nomansky")
     p_launch.add_argument("--with-sky", dest="no_sky", action="store_false", help="Keep volumetric sky (disable auto -nomansky)")
     p_launch.add_argument("--profile-cpu", action="store_true", help="Enable millisecond UE4 CPU/IO micro-profiler hooks")
+    p_launch.add_argument("--sample-cpu", action="store_true", help="Enable 1 kHz zero-hook GameThread CPU sampler (turbo/cpu_samples.bin)")
     p_launch.add_argument("--extra", nargs=argparse.REMAINDER, default=[])
 
     p_en = sub.add_parser("enable", help="Enable a modular map/mod/DLC pak")
@@ -969,7 +982,7 @@ if __name__ == "__main__":
     if args.cmd == "optimize":
         cmd_optimize(Path(args.pak_dir), zstd_level=args.zstd_level, keep_raw_backup=not args.no_backup, compress_vault=args.compress_vault, cache_mb=args.cache_mb)
     elif args.cmd == "launch":
-        cmd_launch(args.extra, wait_exit=not args.no_wait, low_memory=args.low_memory, no_sky=args.no_sky, profile_cpu=args.profile_cpu)
+        cmd_launch(args.extra, wait_exit=not args.no_wait, low_memory=args.low_memory, no_sky=args.no_sky, profile_cpu=args.profile_cpu, sample_cpu=args.sample_cpu)
     elif args.cmd == "enable":
         cmd_toggle_module(args.module, True)
     elif args.cmd == "disable":
