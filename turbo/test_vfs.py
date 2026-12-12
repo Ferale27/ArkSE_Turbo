@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak
+from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak, repack_arkpak
 
 
 def run_vfs_test():
@@ -51,6 +51,24 @@ def run_vfs_test():
         assert (unpack_dir / "shootergame/content/primalearth/dinos/small2.uasset").read_bytes() == d_small2
         assert (unpack_dir / "shootergame/content/primalearth/dinos/largebundle.uasset").read_bytes() == d_large
         assert (unpack_dir / "shootergame/content/primalearth/dinos/empty.uasset").read_bytes() == b""
+
+        # Test pak-to-pak repack_arkpak (Hot-First reorder + predicate filter + higher Zstd level)
+        repack_hot_pak = tmp / "repacked_hot.arkpak"
+        prio = {"shootergame/content/primalearth/dinos/largebundle.uasset": 0, "shootergame/content/primalearth/dinos/small2.uasset": 1}
+        rp_info = repack_arkpak(
+            pak_base,
+            repack_hot_pak,
+            zstd_level=9,
+            priority_order=prio,
+            include_predicate=lambda rel: rel in prio,
+            workers=2,
+        )
+        assert rp_info["files"] == 2
+        verify_arkpak_full(repack_hot_pak, workers=2)
+        rp_unp = tmp / "repacked_unp"
+        unpack_arkpak(repack_hot_pak, rp_unp)
+        assert (rp_unp / "shootergame/content/primalearth/dinos/small2.uasset").read_bytes() == d_small2
+        assert (rp_unp / "shootergame/content/primalearth/dinos/largebundle.uasset").read_bytes() == d_large
 
         # Override pak (last-pak-wins): replaces Small1.uasset
         f_small1.write_bytes(d_small1_v2)
@@ -277,6 +295,7 @@ int wmain(int argc, wchar_t** argv) {
         assert cc_res.returncode == 0, cc_res.stderr
 
         log_file = tmp / "turbo.log"
+        acc_file = tmp / "vfs_accessed.txt"
         cfg = tmp / "ark_turbo.cfg"
         # Include an intentionally mismatched EXE_SIG + bogus HOOK to verify PE signature guard disables hooks safely!
         cfg.write_text(
@@ -284,10 +303,12 @@ int wmain(int argc, wchar_t** argv) {
             f"PAK={pak_base}\n"
             f"PAK={pak_patch}\n"
             f"VFS_STRICT=1\n"
+            f"PREFETCH=1\n"
             f"CACHE_MB=16\n"
             f"EXE_SIG=0x11111111|0x22222222\n"
             f"HOOK=LoadMap|0x1234|15\n"
-            f"LOG_PATH={log_file}\n",
+            f"LOG_PATH={log_file}\n"
+            f"ACCESS_LOG={acc_file}\n",
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -306,7 +327,12 @@ int wmain(int argc, wchar_t** argv) {
         log_txt = log_file.read_text(encoding="utf-8", errors="ignore")
         assert "EXE_SIG mismatch" in log_txt, f"Expected EXE_SIG mismatch warning in log:\n{log_txt}"
         assert "Layer overrides applied (last-pak-wins): 1 files" in log_txt, f"Expected layer override log:\n{log_txt}"
-        print("[OK] PE signature guard + last-pak-wins override + deduplication + strict prefix all verified!")
+        assert acc_file.exists(), "Expected vfs_accessed.txt to be dumped on ExitProcess!"
+        acc_lines = [l for l in acc_file.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+        assert len(acc_lines) == 4, f"Expected 4 accessed files in access log, got {len(acc_lines)}: {acc_lines}"
+        assert "small1.uasset" in acc_lines[0] and "largebundle.uasset" in acc_lines[2]
+        assert "prefetch=" in log_txt, f"Expected prefetch stat in log:\n{log_txt}"
+        print("[OK] PE signature guard + last-pak-wins + dedup + access tracker + prefetcher all verified!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

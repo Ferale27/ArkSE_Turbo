@@ -2,19 +2,21 @@
 
 Optimizador modular, sistema de archivos virtual (VFS) comprimido con **Zstd** y suite de ingeniería inversa/perfilado para **ARK: Survival Evolved** (versión objetivo probada: Steam `v361.8`, `-NoBattlEye`).
 
-Su objetivo es **reducir drásticamente el espacio en disco** (de `~170 GB` a `~36–38 GB` activos para jugar *The Island*, permitiendo mantener ARK en **un solo disco**) y **acelerar el arranque y la carga de mapas** leyendo paquetes secuenciales comprimidos con Zstd en lugar de cientos de miles de archivos sueltos, además de corregir cuellos de botella internos de Unreal Engine 4.
+Su objetivo es **reducir drásticamente el espacio en disco** (de `~170 GB` a **`~26.7 GB`** activos para jugar *The Island*, permitiendo mantener ARK en **un solo disco**) y **acelerar el arranque y la carga de mapas** leyendo paquetes secuenciales Hot-First comprimidos con Zstd en lugar de cientos de miles de archivos sueltos, además de corregir cuellos de botella internos de Unreal Engine 4 y añadir una barra de progreso real en la pantalla de carga nativa.
 
 ---
 
 ## Resultados medidos (PC de referencia: i7-4790 / 16 GB RAM / GTX 960)
 
-| Métrica | Antes (Vanilla suelto en HDD) | Con ARK TurboSlim (`.arkpak` Zstd) |
+| Métrica | Antes (Vanilla suelto en HDD) | Con ARK TurboSlim (`.arkpak` Zstd Hot-First) |
 | :--- | :--- | :--- |
-| **Tamaño activo para The Island** | `170.51 GB` (`150,895` archivos) | **`~36–38 GB`** (`0.47 GB` base + `.arkpak` Zstd) |
-| **Carga Menú Principal (`LoadMap`)** | varios segundos / freezes I/O | **`0.88–1.70 s`** (`~3–6 s` arranque total) |
-| **Carga de The Island (`LoadMap`)** | `> 244 s` incompleta | **`9.46 s`** (`13.47 GB` descomprimidos desde `3.83 GB`) |
+| **Tamaño activo para The Island** | `170.51 GB` (`150,895` archivos) | **`26.69 GB`** (`0.55 GB` base + `26.14 GB` en `.arkpak` Zstd-9/12) |
+| **Carga Menú Principal (`LoadMap`)** | varios segundos / freezes I/O | **`0.76–1.20 s`** (`~3–5 s` arranque total) |
+| **Carga de The Island (`LoadMap`)** | `> 244 s` incompleta | **`8.09 s`** (`1.27 s` VFS I/O con read-ahead + prefetcher paralelo) |
+| **Precarga global (`PrimalGameData`)** | bloqueos de minutos | **`~56–60 s`** (`VFS_ReadFile` reducido `-34%` con caché `384 MB`) |
 | **Búsqueda de archivos ausentes** | `165,707` llamadas `GetFileAttributes` (`70.3 s`) | **`0 s`** (índice hash en RAM, `VFS_STRICT=1`) |
 | **Registro `GObjLoaded` (`473k` objetos)** | Escaneo lineal $O(N^2)$ (congelaba >3 min) | **Tabla hash $O(1)$** (milisegundos) |
+| **Pantalla de carga nativa** | Barra `200 px` en bucle sin progreso real | **Barra `760 px` con %, archivos, GB y ETA reales** |
 
 ---
 
@@ -33,11 +35,12 @@ Por defecto, **ARK TurboSlim funciona completamente dentro de un único disco** 
 
 1. **Audita dependencias reales (`turbo/ue4_deps.py`)**: recorre el grafo `/Game/...` de *The Island* y de los contenedores SeekFree (`BASE_ExtraResourcesContainer_*`, `PrimalGameData_BP`, `MeshBundle`) para conservar únicamente los assets compartidos necesarios de otros DLCs y mapas oficiales (`Mods/*` -> `core_shared_extra.arkpak`, más `Aquatica.umap`) y separar el resto a módulos inactivos.
 2. **Recorta basura innecesaria**: aparta al Vault los shaders DX10 (`*.sm4`), vídeos pregrabados (`Movies/`), binarios de servidor/PDBs de desarrollo (`ShooterGameServer.*`), idiomas distintos de `es`/`en` y `PGARK`.
-3. **Empaqueta en `.arkpak` Zstd (`turbo/arkpak.py`)**: agrupa los archivos pequeños en bloques sólidos de `256 KB` comprimidos con Zstd y reordena los archivos calientes según la traza del profiler si existe.
+3. **Empaqueta y reempaqueta en `.arkpak` Zstd (`turbo/arkpak.py`)**: agrupa los archivos pequeños en bloques sólidos de `256 KB` comprimidos con Zstd (`repack-hot` reordena *Hot-First* según el acceso real grabado en `turbo/vfs_accessed.txt` con Zstd-9/12 y separa opcionalmente los DLC fríos nunca abiertos al módulo reactivable `dlc_cold_assets`).
 4. **Inyecta `ark_turbo.dll` al arrancar (`turbo/ark_turbo.c`)**:
-   - Intercepta Win32 I/O (`CreateFileW/A`, `ReadFile`, `GetFileAttributesW/ExW`, `FindFirstFileW/ExW`, etc.) para servir todo desde los `.arkpak` en memoria/caché CLOCK $O(1)$ (`256 MB` por defecto) con `ZSTD_DCtx` por hilo e I/O paralelo sin desempaquetar en disco.
-   - Valida la firma PE (`EXE_SIG`) de `ShooterGame.exe` antes de activar los hooks resueltos desde `ShooterGame.pdb` (`GObjLoaded` $O(1)$ y telemetría de `UEngine::LoadMap`).
-5. **Arquitectura modular**: puedes activar/desactivar otros mapas oficiales (`mod_Ragnarok`, `mod_TheCenter`, `mod_Valguero`, `mod_CrystalIsles`, `mod_LostIsland`, `mod_FjordurOfficial`), mods de Workshop o bloques extra de DLC en cualquier momento.
+   - Intercepta Win32 I/O (`CreateFileW/A`, `ReadFile`, `GetFileAttributesW/ExW`, `FindFirstFileW/ExW`, etc.) para servir todo desde los `.arkpak` mediante caché CLOCK $O(1)$ (`384 MB` auto en `>=12 GB` RAM, `256 MB` si no), `ZSTD_DCtx` por hilo, `ReadFile(FILE_ATTRIBUTE_NORMAL)` con *read-ahead* nativo de Windows en 4 carriles paralelos y prefetcher secuencial de 2 workers a nivel de pak.
+   - Valida la firma PE (`EXE_SIG`) de `ShooterGame.exe` antes de activar los hooks resueltos desde `ShooterGame.pdb`: aceleración $O(1)$ de `GObjLoaded`, telemetría de `UEngine::LoadMap`, micro-profiler CPU opcional (`--profile-cpu`) y **pantalla de carga nativa mejorada** (barra ampliada a `760 px` con progreso real `0–100%`, archivos, GB y ETA autocalibrados).
+5. **Perfiles gráficos/FPS verificados (`turbo/ini_tuner.py`)**: aplica `Scalability.ini` + `Engine.ini` (`balanced` | `quality` | `performance`) usando exclusivamente CVars verificados en `ShooterGame.exe` (TAA nítido, AF×16, `ViewDistanceScale` optimizado y sin CVars placebo ni inestables en UE 4.5).
+6. **Arquitectura modular**: puedes activar/desactivar otros mapas oficiales (`mod_Ragnarok`, `mod_TheCenter`, `mod_Valguero`, `mod_CrystalIsles`, `mod_LostIsland`, `mod_FjordurOfficial`), `dlc_cold_assets` o mods de Workshop en cualquier momento.
 
 > **Nota importante sobre BattlEye:** El VFS y los hooks inyectan `ark_turbo.dll` en `ShooterGame.exe`, por lo que el juego **siempre se lanza con `-NoBattlEye`** (válido para un jugador, partidas host locales y servidores dedicados sin BattlEye).
 
@@ -93,6 +96,13 @@ $env:ARK_VAULT   = "C:\Program Files (x86)\Steam\steamapps\common\ARK_Vault"
 
   # Desactivarlo de nuevo para recuperar espacio
   .\.venv\Scripts\python.exe turbo\turbo_manager.py disable mod_Ragnarok
+
+  # Aplicar perfil grafico/FPS verificado (Scalability.ini + Engine.ini)
+  .\.venv\Scripts\python.exe turbo\turbo_manager.py tune --profile balanced
+
+  # Reordenar los .arkpak activos en orden Hot-First real (tras jugar una partida) + Zstd-9/12
+  # (--split-cold-dlc separa los assets DLC nunca abiertos a un modulo opcional dlc_cold_assets)
+  .\.venv\Scripts\python.exe turbo\turbo_manager.py repack-hot --zstd-level 9 --seekfree-level 12 --split-cold-dlc
 
   # Verificar integridad completa bloque por bloque de los .arkpak activos (antes de purgar el Vault)
   .\.venv\Scripts\python.exe turbo\turbo_manager.py verify --full

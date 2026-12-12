@@ -143,6 +143,30 @@ def resolve_symbols_from_pdb(
     return hooks
 
 
+PROF_CPU_TARGETS = [
+    ("LoadPackage", "LoadPackage"),
+    ("AsyncTick", "FAsyncPackage::Tick"),
+    ("EndLoad", "EndLoad"),
+    ("CreateExport", "ULinkerLoad::CreateExport"),
+    ("Preload", "ULinkerLoad::Preload"),
+    ("PostLoad", "UObject::ConditionalPostLoad"),
+    ("LoadFromFile", "UWorld::LoadFromFile"),
+    ("FlushStream", "UWorld::FlushLevelStreaming"),
+    ("AddToWorld", "UWorld::AddToWorld"),
+    ("InitActors", "UWorld::InitializeActorsForPlay"),
+    ("InitGame", "AShooterGameMode::InitGame"),
+    ("GC", "CollectGarbage"),
+    ("InitBody", "FBodyInstance::InitBody"),
+    ("InitRHI", "FShaderResource::InitRHI"),
+]
+
+
+def resolve_prof_cpu_hooks(exe_path: Path, pdb_dir: Path) -> list[tuple[str, int, int]]:
+    """Resolve millisecond CPU profiler hooks from ShooterGame.pdb."""
+    resolved = resolve_symbols_from_pdb(exe_path, pdb_dir, PROF_CPU_TARGETS)
+    return [(key, rva, stolen) for key, rva, stolen, _ in resolved]
+
+
 def resolve_ue4_turbo_hooks(exe_path: Path, pdb_dir: Path) -> list[tuple[str, int, int]]:
     """Resolve LoadMap + GObjLoaded/TArray::Add/AddUniqueImpl RVAs from ShooterGame.pdb."""
     pe = pefile.PE(str(exe_path), fast_load=True)
@@ -206,6 +230,51 @@ def resolve_ue4_turbo_hooks(exe_path: Path, pdb_dir: Path) -> list[tuple[str, in
             addu = _find_gobj_call(b"ULinkerLoad::CreateExport")
             if addu and addu[1] >= 14:
                 out.append(("AddUnique", addu[0], addu[1]))
+
+        # Native ARK loading screen real progress bar & status text hooks (optional)
+        ls_targets = [
+            ("LS_BaseProgress", b"SShooterLoadingScreen::BaseGetProgress", True),
+            ("LS_GameProgress", b"SShooterGameLoadingScreen::BaseGetProgress", True),
+            ("LS_LoadAsset", b"SShooterLoadingScreen::GetLoadAsset", True),
+            ("LS_GameLoadAsset", b"SShooterGameLoadingScreen::GetLoadAsset", True),
+            ("FText_FromString", b"FText::FromString", False),
+            ("TArray_WCharAdd", b"TArray<wchar_t,TSizedDefaultAllocator<32> >::AddUninitialized", False),
+        ]
+        for key, sym, need_steal in ls_targets:
+            si = SYMBOL_INFO()
+            si.SizeOfStruct = 88
+            si.MaxNameLen = 512
+            if dbghelp.SymFromName(hProc, sym, ctypes.byref(si)):
+                rva = int(si.Address - base)
+                if need_steal:
+                    off = pe.get_offset_from_rva(rva)
+                    stolen = _check_steal_len(md, raw, off, rva)
+                    if stolen >= 14:
+                        out.append((key, rva, stolen))
+                else:
+                    out.append((key, rva, 0))
+
+        # Locate hardcoded 200x30 (0xc8 x 0x1e) SProgressBar SBox WidthOverride immediates in Construct()
+        for key, sym in (
+            ("LS_BarWidth1", b"SShooterLoadingScreen::Construct"),
+            ("LS_BarWidth2", b"SShooterGameLoadingScreen::Construct"),
+        ):
+            si = SYMBOL_INFO()
+            si.SizeOfStruct = 88
+            si.MaxNameLen = 512
+            if dbghelp.SymFromName(hProc, sym, ctypes.byref(si)):
+                fn_rva = int(si.Address - base)
+                fn_off = pe.get_offset_from_rva(fn_rva)
+                insns = list(md.disasm(raw[fn_off:fn_off + 4500], fn_rva))
+                for idx_i, ins in enumerate(insns):
+                    if ins.mnemonic == "mov" and ins.bytes[-4:] == b"\xc8\x00\x00\x00":
+                        for nxt in insns[idx_i + 1:idx_i + 22]:
+                            if nxt.mnemonic == "mov" and nxt.bytes[-4:] == b"\x1e\x00\x00\x00":
+                                out.append((key, ins.address + ins.size - 4, 0))
+                                break
+                        else:
+                            continue
+                        break
     finally:
         dbghelp.SymCleanup(hProc)
     return out

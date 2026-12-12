@@ -8,8 +8,8 @@ from pathlib import Path
 
 TURBO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TURBO_DIR))
-from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak
-from ini_tuner import apply_turbo_ini, restore_ini
+from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak, repack_arkpak
+from ini_tuner import apply_turbo_ini, restore_ini, PROFILES as GFX_PROFILES
 from paths import (
     detect_ark_root,
     get_default_vault_root,
@@ -19,6 +19,7 @@ from paths import (
 from win32_utils import (
     get_pe_signature,
     resolve_ue4_turbo_hooks,
+    resolve_prof_cpu_hooks,
     launch_and_inject_dll,
     detect_hardware_profile,
 )
@@ -32,6 +33,7 @@ DLL_PATH = TURBO_DIR / "ark_turbo.dll"
 CLOSURE_JSON = TURBO_DIR / "theisland_closure.json"
 MANIFEST_JSON = TURBO_DIR / "turbo_manifest.json"
 CFG_PATH = TURBO_DIR / "ark_turbo.cfg"
+ACCESS_LOG_PATH = TURBO_DIR / "vfs_accessed.txt"
 VAULT_ROOT = get_default_vault_root(ARK_ROOT)
 DEFAULT_PAK_DIR = get_default_pak_dir(ARK_ROOT)
 
@@ -90,8 +92,23 @@ def resolve_ue4_hook_rvas() -> list[tuple[str, int, int]]:
 
 
 def load_profiler_priority() -> dict[str, int]:
-    """Read profiler trace so hot startup files are packed sequentially in load order."""
-    prio = {}
+    """Read real VFS access order (turbo/vfs_accessed.txt preferred) or profiler trace so hot files pack first."""
+    prio: dict[str, int] = {}
+    if ACCESS_LOG_PATH.exists():
+        idx = 0
+        for line in ACCESS_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                rel = parts[3].strip().replace("\\", "/").lower()
+                if rel and rel not in prio:
+                    prio[rel] = idx
+                    idx += 1
+        if prio:
+            print(f"[PRIO] Loaded {len(prio):,} real hot-load paths from {ACCESS_LOG_PATH.name}.")
+            return prio
+
     runs_dir = TURBO_DIR.parent / "profiler" / "runs"
     if not runs_dir.exists():
         return prio
@@ -165,16 +182,24 @@ def get_dir_size(p: Path, exclude: Path | None = None) -> int:
     return tot
 
 
+def default_cache_mb_for_hw(hw: dict | None = None) -> int:
+    hw = hw or detect_hardware_profile()
+    return 384 if float(hw.get("ram_gb", 0.0)) >= 12.0 else 256
+
+
 def write_turbo_cfg(
     active_paks: list[Path],
     hook_rvas: list[tuple[str, int, int]],
-    cache_mb: int = 256,
+    cache_mb: int = 384,
     exe_sig: tuple[int, int] | None = None,
+    prefetch: bool = True,
 ):
     lines = [
         f"ARK_ROOT={ARK_ROOT}",
         f"LOG_PATH={TURBO_DIR / 'ark_turbo.log'}",
+        f"ACCESS_LOG={ACCESS_LOG_PATH}",
         "VFS_STRICT=1",
+        f"PREFETCH={1 if prefetch else 0}",
         f"CACHE_MB={cache_mb}",
     ]
     if exe_sig is not None:
@@ -195,7 +220,7 @@ def cmd_optimize(
     clean_junk: bool = True,
     archive_inactive_mods: bool = True,
     compress_vault: bool = False,
-    cache_mb: int = 256,
+    cache_mb: int | None = None,
     progress_cb=None,
 ):
     def log(msg: str):
@@ -443,6 +468,8 @@ def cmd_optimize(
     # Step 6: Write config, manifest, and tune INIs using detected hardware profile
     log("[6/6] Generando ark_turbo.cfg y ajustando Engine.ini/GameUserSettings.ini segun hardware...")
     hw = detect_hardware_profile()
+    if cache_mb is None:
+        cache_mb = default_cache_mb_for_hw(hw)
     write_turbo_cfg(active_paks, hook_rvas, cache_mb=cache_mb, exe_sig=exe_sig)
     apply_turbo_ini()
 
@@ -547,11 +574,18 @@ def _sync_hooks_if_exe_updated():
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
     saved_sig = manifest.get("exe_sig")
     if saved_sig and len(saved_sig) == 2 and (int(saved_sig[0]), int(saved_sig[1])) == cur_sig:
-        # Ensure EXE_SIG is present in ark_turbo.cfg too
-        if CFG_PATH.exists() and "EXE_SIG=" not in CFG_PATH.read_text(encoding="utf-8", errors="ignore"):
+        # Ensure EXE_SIG, ACCESS_LOG, and latest loading screen hooks are present in ark_turbo.cfg
+        cfg_txt = CFG_PATH.read_text(encoding="utf-8", errors="ignore") if CFG_PATH.exists() else ""
+        has_ls = ("LS_BaseProgress" in cfg_txt) and ("LS_BarWidth1" in cfg_txt)
+        if not has_ls:
+            new_rvas = resolve_ue4_hook_rvas()
+            if new_rvas:
+                manifest["hook_rvas"] = new_rvas
+                MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        if "EXE_SIG=" not in cfg_txt or "ACCESS_LOG=" not in cfg_txt or not has_ls:
             active_paks = [Path(v["pak"]) for v in manifest.get("modules", {}).values() if v.get("active") and v.get("pak")]
             hook_rvas = [tuple(x) for x in manifest.get("hook_rvas", [])]
-            write_turbo_cfg(active_paks, hook_rvas, cache_mb=int(manifest.get("cache_mb", 256)), exe_sig=cur_sig)
+            write_turbo_cfg(active_paks, hook_rvas, cache_mb=int(manifest.get("cache_mb", 384)), exe_sig=cur_sig)
         return
 
     print(f"[INFO] Verificando firma PE de ShooterGame.exe (0x{cur_sig[0]:08x}|0x{cur_sig[1]:08x})...")
@@ -576,12 +610,34 @@ def _default_launch_flags() -> list[str]:
     return flags
 
 
-def cmd_launch(extra_args: list[str], wait_exit: bool = True, low_memory: bool | None = None, no_sky: bool | None = None):
+def cmd_launch(
+    extra_args: list[str],
+    wait_exit: bool = True,
+    low_memory: bool | None = None,
+    no_sky: bool | None = None,
+    profile_cpu: bool = False,
+):
     if not DLL_PATH.exists():
         raise FileNotFoundError(f"Missing {DLL_PATH}")
     if not CFG_PATH.exists():
         raise FileNotFoundError(f"Missing {CFG_PATH}. Run optimize first.")
     _sync_hooks_if_exe_updated()
+
+    cfg_to_use = CFG_PATH
+    if profile_cpu:
+        pdb_dir = ARK_BIN if PDB_PATH.exists() else (VAULT_ROOT / "dev")
+        if not (pdb_dir / "ShooterGame.pdb").exists():
+            raise FileNotFoundError(f"Missing ShooterGame.pdb in {pdb_dir} for --profile-cpu")
+        print("[PROF] Resolving 14 UE4 CPU profiler hooks from ShooterGame.pdb...")
+        prof_hooks = resolve_prof_cpu_hooks(EXE_PATH, pdb_dir)
+        prof_cfg = TURBO_DIR / "ark_turbo_prof.cfg"
+        base_lines = CFG_PATH.read_text(encoding="utf-8").splitlines()
+        base_lines.append("PROF_CPU=1")
+        for key, rva, stolen in prof_hooks:
+            base_lines.append(f"PROF_HOOK={key}|0x{rva:x}|{stolen}")
+        prof_cfg.write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+        cfg_to_use = prof_cfg
+        print(f"[PROF] Resolved {len(prof_hooks)} CPU hooks -> {prof_cfg.name}")
 
     base_args = _default_launch_flags()
     if low_memory is True and "-lowmemory" not in base_args:
@@ -594,9 +650,11 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True, low_memory: bool |
         base_args.remove("-nomansky")
 
     extra_low = {x.lower() for x in extra_args}
-    cmd_args = [a for a in base_args if a.lower() not in extra_low] + extra_args
+    pos_args = [x for x in extra_args if not x.startswith("-")]
+    flag_extras = [x for x in extra_args if x.startswith("-")]
+    cmd_args = pos_args + [a for a in base_args if a.lower() not in extra_low] + flag_extras
     cmd_line = f'"{EXE_PATH}" ' + " ".join(cmd_args)
-    os.environ["ARK_TURBO_CFG"] = str(CFG_PATH)
+    os.environ["ARK_TURBO_CFG"] = str(cfg_to_use)
     print(f"[LAUNCH] {cmd_line}")
 
     pid, _, _ = launch_and_inject_dll(EXE_PATH, ARK_BIN, cmd_line, DLL_PATH, wait_exit=wait_exit, resume=True)
@@ -640,6 +698,105 @@ def cmd_verify(full: bool = False, progress_cb=None) -> bool:
             ok_all = False
     log("[VERIFY] TODOS LOS PAQUETES OK." if ok_all else "[VERIFY] SE DETECTARON ERRORES EN ALGUN PAQUETE.")
     return ok_all
+
+
+def cmd_repack_hot(
+    zstd_level: int = 9,
+    seekfree_level: int = 12,
+    split_cold_dlc: bool = False,
+    progress_cb=None,
+):
+    """Repack active .arkpak containers in Hot-First order using turbo/vfs_accessed.txt + higher Zstd level.
+    Optionally splits never-opened DLC files from core_dlc_shared into toggleable vault module dlc_cold_assets."""
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
+
+    if not MANIFEST_JSON.exists():
+        log("No manifest found. Run optimize first.")
+        return False
+    if not ACCESS_LOG_PATH.exists():
+        log(f"[ERR] No existe {ACCESS_LOG_PATH}. Ejecuta primero una partida en The Island para generar el mapa de accesos reales.")
+        return False
+
+    prio = load_profiler_priority()
+    if len(prio) < 1000:
+        log(f"[WARN] {ACCESS_LOG_PATH.name} solo tiene {len(prio)} archivos (parece solo del menu principal). Entra primero en The Island antes de ejecutar repack-hot.")
+        return False
+
+    manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+    mods = manifest.get("modules", {})
+    vault_root = Path(manifest.get("vault_root", str(VAULT_ROOT)))
+    vault_mods = vault_root / "modules"
+    vault_mods.mkdir(parents=True, exist_ok=True)
+    pak_dir = Path(manifest.get("pak_dir", str(DEFAULT_PAK_DIR)))
+
+    before_bytes = sum(Path(v["pak"]).stat().st_size for v in mods.values() if v.get("active") and v.get("pak") and Path(v["pak"]).exists())
+    log(f"[REPACK] Iniciando Hot-First repack (zstd={zstd_level}, seekfree={seekfree_level}, split_cold_dlc={split_cold_dlc})...")
+    log(f"         Tamano actual de paks activos: {before_bytes / 1024**3:.2f} GB | Archivos calientes en traza: {len(prio):,}")
+
+    t0 = time.perf_counter()
+    for name, entry in list(sorted(mods.items())):
+        if not entry.get("active") or not entry.get("pak"):
+            continue
+        pak = Path(entry["pak"])
+        if not pak.exists():
+            continue
+
+        if name == "core_dlc_shared" and split_cold_dlc:
+            cold_pak = vault_mods / "dlc_cold_assets.arkpak"
+            log(f"[REPACK] Separando assets DLC frios (nunca abiertos) -> {cold_pak.name}...")
+            cold_info = repack_arkpak(
+                pak,
+                cold_pak,
+                zstd_level=zstd_level,
+                priority_order=None,
+                include_predicate=lambda rel, p=prio: rel not in p,
+            )
+            if cold_info:
+                mods["dlc_cold_assets"] = {
+                    "type": "dlc_extra",
+                    "active": False,
+                    "pak": str(cold_pak),
+                    **cold_info,
+                }
+                log(f"[REPACK] Reempaquetando {pak.name} (solo archivos calientes, lvl={zstd_level})...")
+                hot_info = repack_arkpak(
+                    pak,
+                    pak,
+                    zstd_level=zstd_level,
+                    priority_order=prio,
+                    include_predicate=lambda rel, p=prio: rel in p,
+                )
+                if hot_info:
+                    entry.update(hot_info)
+                continue
+
+        lvl = seekfree_level if name == "core_seekfree" else zstd_level
+        log(f"[REPACK] Reordenando Hot-First {pak.name} (lvl={lvl})...")
+        pred = None
+        if name == "core_seekfree" and split_cold_dlc:
+            pred = lambda rel, p=prio: (rel in p) or (not rel.startswith("shootergame/seekfreecontent/mods/"))
+        info = repack_arkpak(pak, pak, zstd_level=lvl, priority_order=prio, include_predicate=pred)
+        if info:
+            entry.update(info)
+
+    active_paks = [Path(v["pak"]) for v in mods.values() if v.get("active") and v.get("pak")]
+    hook_rvas = [tuple(x) for x in manifest.get("hook_rvas", [])]
+    cache_mb = int(manifest.get("cache_mb", 256))
+    raw_sig = manifest.get("exe_sig")
+    exe_sig = (int(raw_sig[0]), int(raw_sig[1])) if raw_sig and len(raw_sig) == 2 else get_exe_signature()
+    manifest["zstd_level"] = zstd_level
+    write_turbo_cfg(active_paks, hook_rvas, cache_mb=cache_mb, exe_sig=exe_sig)
+    MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    after_bytes = sum(p.stat().st_size for p in active_paks if p.exists())
+    saved = before_bytes - after_bytes
+    log(f"\n=== REPACK-HOT COMPLETADO en {time.perf_counter()-t0:.1f}s ===")
+    log(f"  Paks activos ANTES : {before_bytes / 1024**3:.2f} GB")
+    log(f"  Paks activos AHORA : {after_bytes / 1024**3:.2f} GB (ahorrados {saved / 1024**3:.2f} GB)")
+    return True
 
 
 def cmd_unpack(out_dir: Path | None = None, progress_cb=None) -> bool:
@@ -763,7 +920,7 @@ if __name__ == "__main__":
     p_opt = sub.add_parser("optimize", help="Optimize & pack ARK into modular Zstd .arkpak containers")
     p_opt.add_argument("--pak-dir", default=str(DEFAULT_PAK_DIR), help="Target directory for active .arkpak files (default: <ARK_ROOT>\\_TurboPaks on the same drive)")
     p_opt.add_argument("--zstd-level", type=int, default=6)
-    p_opt.add_argument("--cache-mb", type=int, default=256)
+    p_opt.add_argument("--cache-mb", type=int, default=None, help="VFS block cache in MB (default: auto 384MB >=12GB RAM, else 256MB)")
     p_opt.add_argument("--no-backup", action="store_true", help="Do not move raw files to raw_backup (deletes packed raw files after verify)")
     p_opt.add_argument("--compress-vault", action="store_true", help="Also Zstd-compress inactive maps/DLCs into Vault .arkpak files")
 
@@ -773,6 +930,7 @@ if __name__ == "__main__":
     p_launch.add_argument("--no-lowmemory", dest="low_memory", action="store_false", help="Disable auto -lowmemory")
     p_launch.add_argument("--nomansky", dest="no_sky", action="store_true", default=None, help="Force -nomansky")
     p_launch.add_argument("--with-sky", dest="no_sky", action="store_false", help="Keep volumetric sky (disable auto -nomansky)")
+    p_launch.add_argument("--profile-cpu", action="store_true", help="Enable millisecond UE4 CPU/IO micro-profiler hooks")
     p_launch.add_argument("--extra", nargs=argparse.REMAINDER, default=[])
 
     p_en = sub.add_parser("enable", help="Enable a modular map/mod/DLC pak")
@@ -786,6 +944,14 @@ if __name__ == "__main__":
     p_unp = sub.add_parser("unpack", help="Extract active .arkpak files back to loose files")
     p_unp.add_argument("--out", default=None, help="Output directory (defaults to ARK_ROOT)")
 
+    p_tune = sub.add_parser("tune", help="Apply verified UE4.5 graphics/FPS profile (Scalability.ini + Engine.ini)")
+    p_tune.add_argument("--profile", choices=GFX_PROFILES, default="balanced", help="balanced | quality | performance")
+
+    p_rep = sub.add_parser("repack-hot", help="Reorder active .arkpak files Hot-First using vfs_accessed.txt + tighter Zstd")
+    p_rep.add_argument("--zstd-level", type=int, default=9)
+    p_rep.add_argument("--seekfree-level", type=int, default=12)
+    p_rep.add_argument("--split-cold-dlc", action="store_true", help="Move never-opened DLC files from core_dlc_shared into toggleable module dlc_cold_assets")
+
     p_purge = sub.add_parser("purge-vault", help="Delete raw_backup and junk in Vault to free GB")
     p_purge.add_argument("--all", action="store_true", help="Also delete disabled map/mod .arkpak modules")
 
@@ -798,7 +964,7 @@ if __name__ == "__main__":
     if args.cmd == "optimize":
         cmd_optimize(Path(args.pak_dir), zstd_level=args.zstd_level, keep_raw_backup=not args.no_backup, compress_vault=args.compress_vault, cache_mb=args.cache_mb)
     elif args.cmd == "launch":
-        cmd_launch(args.extra, wait_exit=not args.no_wait, low_memory=args.low_memory, no_sky=args.no_sky)
+        cmd_launch(args.extra, wait_exit=not args.no_wait, low_memory=args.low_memory, no_sky=args.no_sky, profile_cpu=args.profile_cpu)
     elif args.cmd == "enable":
         cmd_toggle_module(args.module, True)
     elif args.cmd == "disable":
@@ -809,6 +975,10 @@ if __name__ == "__main__":
             sys.exit(1)
     elif args.cmd == "unpack":
         cmd_unpack(Path(args.out) if args.out else None)
+    elif args.cmd == "tune":
+        apply_turbo_ini(profile=args.profile)
+    elif args.cmd == "repack-hot":
+        cmd_repack_hot(zstd_level=args.zstd_level, seekfree_level=args.seekfree_level, split_cold_dlc=args.split_cold_dlc)
     elif args.cmd == "purge-vault":
         cmd_purge_vault(keep_modules=not args.all)
     elif args.cmd == "restore":

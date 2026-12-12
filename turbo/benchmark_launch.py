@@ -14,6 +14,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--duration", type=int, default=45)
     ap.add_argument("--stop-on-loadmap", action="store_true")
+    ap.add_argument("--loadmaps", type=int, default=1, help="Number of LoadMap END events to wait for")
+    ap.add_argument("--profile-cpu", action="store_true")
     args = ap.parse_args()
 
     log_path = TURBO_DIR / "ark_turbo.log"
@@ -21,7 +23,7 @@ def main():
         log_path.unlink()
 
     t0 = time.perf_counter()
-    pid = tm.cmd_launch(["TheIsland?listen", "-Windowed", "-ResX=1024", "-ResY=576"], wait_exit=False)
+    pid = tm.cmd_launch(["TheIsland?listen", "-Windowed", "-ResX=1024", "-ResY=576"], wait_exit=False, profile_cpu=args.profile_cpu)
     proc = psutil.Process(pid)
     proc.cpu_percent(interval=None)
 
@@ -41,7 +43,7 @@ def main():
 
             if args.stop_on_loadmap and log_path.exists():
                 txt = log_path.read_text(encoding="utf-8", errors="ignore")
-                if "UEngine::LoadMap END" in txt and not load_done:
+                if txt.count("UEngine::LoadMap END") >= args.loadmaps and not load_done:
                     load_done = True
                     print(f"\n[SUCCESS] LoadMap END detected at t={elapsed:.2f}s! Holding 5s...", flush=True)
                     time.sleep(5.0)

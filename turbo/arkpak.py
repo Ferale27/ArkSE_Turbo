@@ -416,3 +416,202 @@ def unpack_arkpak(pak_path: Path, out_root: Path, overwrite: bool = True) -> dic
         "bytes": extracted_bytes,
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
+
+
+def repack_arkpak(
+    src_pak: Path,
+    out_pak: Path,
+    zstd_level: int = 9,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    priority_order: dict[str, int] | None = None,
+    include_predicate=None,
+    workers: int = 8,
+):
+    """Stream-repack an existing .arkpak directly into a new (or same) .arkpak with new ordering,
+    Zstd level, and optional include_predicate(rel_path) filter — no loose files needed on disk!"""
+    t0 = time.perf_counter()
+    out_pak.parent.mkdir(parents=True, exist_ok=True)
+
+    HEADER_FMT = "<4sIIIQQQQQQQ"
+    HEADER_SIZE = struct.calcsize(HEADER_FMT)
+    BLOCK_FMT = "<QIIII"
+    FILE_FMT = "<QQIIII"
+
+    with open(src_pak, "rb") as fin:
+        hdr = fin.read(HEADER_SIZE)
+        magic, ver, src_blk_sz, _, nfiles, nblocks, f_off, b_off, s_off, s_csz, s_rsz = struct.unpack(HEADER_FMT, hdr)
+        if magic != ARKP_MAGIC or ver != ARKP_VERSION or src_blk_sz == 0:
+            raise AssertionError(f"Bad header in {src_pak}")
+        fin.seek(f_off)
+        ftab = fin.read(nfiles * 32)
+        fin.seek(b_off)
+        btab = fin.read(nblocks * 24)
+        fin.seek(s_off)
+        spool = zstd_decompress(fin.read(s_csz))
+
+        src_blocks = [struct.unpack_from(BLOCK_FMT, btab, i * 24) for i in range(nblocks)]
+
+        selected = []
+        for i in range(nfiles):
+            _, rsz, p_off, fblk, off_blk, _ = struct.unpack_from(FILE_FMT, ftab, i * 32)
+            end = spool.index(0, p_off)
+            rel = spool[p_off:end].decode("utf-8").lower()
+            if include_predicate is not None and not include_predicate(rel):
+                continue
+            prio = priority_order.get(rel, 999999999) if priority_order else 999999999
+            selected.append((prio, rel, rsz, fblk, off_blk))
+
+        if not selected:
+            print(f"[SKIP] No matching files to repack into {out_pak.name}")
+            return None
+
+        selected.sort(key=lambda x: (x[0], x[1]))
+
+        # Small LRU cache of decompressed source blocks (16 blocks = 4 MB) to speed up reordering
+        src_cache: dict[int, bytes] = {}
+        src_cache_order: list[int] = []
+
+        def get_src_block(bidx: int) -> bytes:
+            b = src_cache.get(bidx)
+            if b is not None:
+                return b
+            coff, csz, brsz, bflg, _ = src_blocks[bidx]
+            fin.seek(coff)
+            cdata = fin.read(csz)
+            raw = zstd_decompress(cdata) if bflg == 1 else cdata
+            if len(raw) != brsz:
+                raise AssertionError(f"Corrupt source block {bidx} in {src_pak}")
+            src_cache[bidx] = raw
+            src_cache_order.append(bidx)
+            if len(src_cache_order) > 32:
+                evict = src_cache_order.pop(0)
+                src_cache.pop(evict, None)
+            return raw
+
+        def iter_file_chunks(rsz: int, fblk: int, off_blk: int, chunk_sz: int):
+            rem = rsz
+            pos = 0
+            buf = bytearray()
+            while rem > 0:
+                abs_off = off_blk + pos
+                bidx = fblk + (abs_off // src_blk_sz)
+                in_b = abs_off % src_blk_sz
+                braw = get_src_block(bidx)
+                take = min(rem, len(braw) - in_b)
+                buf.extend(braw[in_b:in_b + take])
+                pos += take
+                rem -= take
+                while len(buf) >= chunk_sz:
+                    yield bytes(buf[:chunk_sz])
+                    del buf[:chunk_sz]
+            if buf:
+                yield bytes(buf)
+
+        tmp_pak = out_pak.with_suffix(".arkpak.repack.tmp")
+        file_records = []
+        block_records = []
+        pending_compress = []
+        cur_buf = bytearray()
+        cur_block_idx = 0
+        total_raw = 0
+
+        def flush_pending(fout, pool):
+            if not pending_compress:
+                return
+            for _, payload, rsz_b, flags_b in pool.map(_compress_block, pending_compress):
+                off = fout.tell()
+                fout.write(payload)
+                block_records.append((off, len(payload), rsz_b, flags_b))
+            pending_compress.clear()
+
+        with open(tmp_pak, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
+            fout.write(b"\x00" * HEADER_SIZE)
+
+            def queue_block(bdata: bytes):
+                nonlocal cur_block_idx
+                pending_compress.append((cur_block_idx, bdata, zstd_level))
+                cur_block_idx += 1
+                if len(pending_compress) >= 64:
+                    flush_pending(fout, pool)
+
+            for _, rel, rsz, fblk, off_blk in selected:
+                rel_b = rel.encode("utf-8")
+                h64 = fnv1a_64(rel_b)
+                total_raw += rsz
+                if rsz == 0:
+                    file_records.append((rel_b, h64, 0, 0, 0))
+                    continue
+
+                if rsz < block_size:
+                    raw_data = b"".join(iter_file_chunks(rsz, fblk, off_blk, block_size))
+                    if len(cur_buf) + len(raw_data) > block_size:
+                        queue_block(bytes(cur_buf))
+                        cur_buf.clear()
+                    off_in_blk = len(cur_buf)
+                    first_blk = cur_block_idx
+                    cur_buf.extend(raw_data)
+                    file_records.append((rel_b, h64, len(raw_data), first_blk, off_in_blk))
+                else:
+                    if cur_buf:
+                        queue_block(bytes(cur_buf))
+                        cur_buf.clear()
+                    first_blk = cur_block_idx
+                    for chunk in iter_file_chunks(rsz, fblk, off_blk, block_size):
+                        queue_block(chunk)
+                    file_records.append((rel_b, h64, rsz, first_blk, 0))
+
+            if cur_buf:
+                queue_block(bytes(cur_buf))
+                cur_buf.clear()
+            flush_pending(fout, pool)
+
+            str_pool = bytearray()
+            file_table_bytes = bytearray()
+            for rel_b, h64, rsz_f, fblk_f, off_blk_f in file_records:
+                p_off_f = len(str_pool)
+                str_pool.extend(rel_b)
+                str_pool.append(0)
+                file_table_bytes.extend(struct.pack(FILE_FMT, h64, rsz_f, p_off_f, fblk_f, off_blk_f, 0))
+
+            block_table_bytes = bytearray()
+            for coff, csz, rsz_b, flg in block_records:
+                block_table_bytes.extend(struct.pack(BLOCK_FMT, coff, csz, rsz_b, flg, 0))
+
+            files_offset = fout.tell()
+            fout.write(file_table_bytes)
+            blocks_offset = fout.tell()
+            fout.write(block_table_bytes)
+            strings_offset = fout.tell()
+            strings_comp = zstd_compress(bytes(str_pool), level=zstd_level)
+            fout.write(strings_comp)
+
+            fout.seek(0)
+            fout.write(struct.pack(
+                HEADER_FMT,
+                ARKP_MAGIC,
+                ARKP_VERSION,
+                block_size,
+                0,
+                len(file_records),
+                len(block_records),
+                files_offset,
+                blocks_offset,
+                strings_offset,
+                len(strings_comp),
+                len(str_pool),
+            ))
+
+    # Release src_pak handle before atomic replace (in case src_pak == out_pak!)
+    assert verify_arkpak_sample(tmp_pak, 25), f"Verification failed for repacked {out_pak}"
+    os.replace(tmp_pak, out_pak)
+    final_sz = out_pak.stat().st_size
+    dt = time.perf_counter() - t0
+    ratio = final_sz / total_raw if total_raw else 1.0
+    print(f"[REPACKED] {out_pak.name:28s} | {len(file_records):6,d} files | {total_raw/1048576:8.1f} MB -> {final_sz/1048576:7.1f} MB (lvl={zstd_level}, ratio={ratio:.3f}) in {dt:.1f}s")
+    return {
+        "pak": str(out_pak),
+        "files": len(file_records),
+        "blocks": len(block_records),
+        "raw_bytes": total_raw,
+        "pak_bytes": final_sz,
+    }

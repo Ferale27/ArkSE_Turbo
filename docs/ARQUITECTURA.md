@@ -24,8 +24,9 @@ Definido en [turbo/arkpak.py](file:///c:/Users/Ferale/Documents/antigravity/ARK/
   - Archivos `< block_size` se empaquetan de forma sólida contigua dentro del mismo bloque (evita fragmentación y aprovecha compresión cruzada entre `.uasset` pequeños).
   - Archivos `>= block_size` empiezan en el offset `0` de bloques propios alineados.
   - Cada bloque se comprime con **Zstd** (`flags=1` si comprimido ahorra bytes, `flags=0` raw si no).
-- **Ordenamiento por traza (`load_profiler_priority`)**:
-  - Si hay traza en `profiler/runs/*/ark_trace.jsonl`, los archivos accedidos al arrancar van primero en orden secuencial.
+- **Ordenamiento *Hot-First* real (`load_profiler_priority` y `repack_arkpak`)**:
+  - `ark_turbo.dll` registra sin overhead el orden cronológico de apertura y bytes leídos de cada archivo virtual en `turbo/vfs_accessed.txt` (incluyendo cabecera de calibración `# preload_files=... preload_mb=... map_mb=...` y protección contra sobrescritura por sesiones cortas de menú).
+  - `repack-hot` reempaqueta de pak a pak colocando primero los archivos calientes en orden secuencial real con Zstd-9 (y Zstd-12 en `core_seekfree`), y permite separar los assets de DLC nunca abiertos (`--split-cold-dlc`) al módulo opcional `dlc_cold_assets.arkpak`.
 - **Tabla de archivos (`ArkPakFileRec`, 32 bytes)**:
   - `path_hash` (FNV-1a 64 bits sobre la ruta minúscula con `/`), `raw_size`, `path_off` (dentro del string pool comprimido), `first_block`, `off_in_block`.
 
@@ -50,16 +51,22 @@ Parchea la IAT de `KERNEL32.dll` en `ShooterGame.exe`:
 ### 3.3 Decisiones críticas descubiertas durante depuración
 1. **Pool dinámico de `VHandle` con freelist $O(1)$ y `SRWLOCK` (`VHANDLE_CHUNK=4096`, `VHANDLE_CHUNKS=256`)**:
    - Un límite estático de `4096` handles provocaba que UE4 recibiera `INVALID_HANDLE_VALUE` al abrir miles de `ULinkerLoad` concurrentes durante la precarga asíncrona (`vh_peak` observado al cargar The Island = **`32,141`**), disparando `LinkerLoad.cpp:2927`. Con chunks dinámicos, freelist intrusiva $O(1)$ y `SRWLOCK` por handle soporta hasta `1,048,575` handles sin búsqueda lineal ni `InitializeCriticalSection`/`DeleteCriticalSection`.
-2. **Hot-path de caché $O(1)$ CLOCK + `ZSTD_DCtx` por hilo (TLS) + I/O paralelo**:
-   - Cada `.arkpak` abre hasta 4 handles de lectura independientes (`PAK_IO_HANDLES=4`) para permitir lecturas concurrentes del SSD.
-   - Cada hilo trabajador reutiliza su propio `ZSTD_DCtx` y buffers scratch vía TLS (liberados en `DLL_THREAD_DETACH`), y al insertar en caché realiza un intercambio de puntero sin `memcpy` de 256 KB.
+2. **Hot-path de caché $O(1)$ CLOCK (`384 MB` auto en `>=12 GB` RAM) + `ZSTD_DCtx` por hilo + `ReadFile` paralelo con *read-ahead* + prefetcher de 2 workers**:
+   - Cada `.arkpak` abre 4 handles independientes (`PAK_IO_HANDLES=4`) con **`FILE_ATTRIBUTE_NORMAL`** (sin `FILE_FLAG_RANDOM_ACCESS` y sin `MapViewOfFile`, ya que los benchmarks sobre `core_primalearth.arkpak` demostraron que `ReadFile` con *read-ahead* del Cache Manager de Windows es **2.35x–2.93x más rápido** en SSD frío multihilo que los *page faults* de 4 KB de `MapViewOfFile`).
+   - Cada hilo obtiene un `io_lane` exclusivo en su TLS (`ThreadDecompState`), reutiliza su propio `ZSTD_DCtx` y realiza *pointer-swap* sin `memcpy` de 256 KB al insertar en caché.
+   - Un prefetcher en segundo plano (`PREFETCH_WORKERS=2`, `THREAD_PRIORITY_BELOW_NORMAL`, cola circular de 128 bloques) rastrea lecturas secuenciales a nivel de `MountedPak` (`pf_last_blk`/`pf_seq_run`), adelantando `2–4` bloques incluso a través de miles de `.uasset` pequeños ordenados *Hot-First*.
    - La caché de bloques usa tabla hash de direccionamiento abierto con borrado por desplazamiento hacia atrás (cero tombstones) y política CLOCK $O(1)$ sin data races.
-2. **`VFS_STRICT=1` con snapshot físico inicial**:
+3. **`VFS_STRICT=1` con snapshot físico inicial**:
    - En `DllMain` escanea los archivos físicos que quedan bajo `ShooterGame/Content`, `ShooterGame/SeekFreeContent` y `Engine/Content` (y registra nuevas escrituras en runtime bajo lock compartido/exclusivo). Cualquier consulta dentro de esos árboles que no exista ni en el VFS ni en el snapshot devuelve `ERROR_FILE_NOT_FOUND` en RAM.
-3. **Aceleración $O(1)$ de `GObjLoaded.AddUnique`**:
+4. **Aceleración $O(1)$ de `GObjLoaded.AddUnique`**:
    - UE4 llama a `TArray<UObject*>::AddUniqueImpl` sobre el array global `GObjLoaded` dentro de `ULinkerLoad::CreateExport`. Con `~400,000–473,000` objetos vivos al cargar paquetes SeekFree gigantes, el `TArray::Find` lineal convertía la carga en $O(N^2)$ bloqueando el hilo principal minutos enteros.
    - `hook_AddUnique` mantiene una tabla hash abierta sincronizada por generación (`g_gobj_ht`) solo cuando `arr == g_gobj_loaded`, y delega las inserciones reales en `TArray::Add` preservando el orden y semántica exacta del array.
-4. **Por qué NO se hookean `PlayMovie` ni `WaitMovie`**:
+5. **Pantalla de carga nativa con progreso real (`SShooterLoadingScreen` / `SShooterGameLoadingScreen`)**:
+   - En Vanilla, `BaseGetProgress()` consulta `GetAsyncLoadPercentage(GetLastLoadRequest())` (solo el paquete individual actual), haciendo que la barra de `200 px` se reinicie miles de veces durante `PrimalGameData`.
+   - `ark_turbo.c` hookea `BaseGetProgress` y `GetLoadAsset` (construyendo `FText` nativo mediante `TArray<wchar_t>::AddUninitialized` + `FText::FromString` sobre el allocator de UE4) y amplía el `WidthOverride` hardcoded de `200 px` → **`760 px`** (`LS_BarWidth1`/`LS_BarWidth2` localizados automáticamente vía Capstone, verificando `== 200` antes de parchear). Se autocalibra desde la cabecera de `turbo/vfs_accessed.txt` mostrando progreso monotónico (`1–85%` precarga `PrimalGameData`, `85–99%` `LoadMap`), archivos, GB y ETA en directo.
+6. **Micro-profiler CPU opt-in (`launch --profile-cpu`)**:
+   - Resuelve 14 funciones clave de UE4 (`LoadPackage`, `FAsyncPackage::Tick`, `CreateExport`, `Preload`, `PostLoad`, `InitActors`, `InitGame`, `CollectGarbage`, `InitBody`, `InitRHI`, etc.) en un `ark_turbo_prof.cfg` temporal y mide tiempos inclusivos al milisegundo por ventana (`BEFORE_LOADMAP` / `DURING_LOADMAP`) junto a `VFS_ReadFile`, `VFS_DiskIO` y `VFS_Zstd`.
+7. **Por qué NO se hookean `PlayMovie` ni `WaitMovie`**:
    - Al mover `ShooterGame/Content/Movies/*` al Vault, UE4 ya omite la reproducción de vídeos de forma nativa dentro de `FDefaultGameMoviePlayer::PlayMovie`.
    - Hookear `WaitForMovieToFinish` omitía `UGameEngine::SwitchGameWindowToUseGameViewport()`, dejando la ventana negra; y hookear `PlayMovie` devolviendo `false` dejaba sin inicializar los flags de finalización (`+0x70`, `+0x78`, `+0x100`), bloqueando indefinidamente tras crear superviviente.
 

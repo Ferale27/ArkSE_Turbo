@@ -69,11 +69,17 @@ class ArkTurboApp(tk.Tk):
         self.backup_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             opt,
-            text=f"Guardar backup temporal ({tm.VAULT_ROOT.name})",
+            text=f"Backup temporal ({tm.VAULT_ROOT.name})",
             variable=self.backup_var,
             bg="#1b2230", fg="#e6edf3", selectcolor="#12161f",
             activebackground="#1b2230", activeforeground="#e6edf3",
-        ).grid(row=0, column=5, padx=12)
+        ).grid(row=0, column=5, padx=10)
+
+        ttk.Label(opt, text="Perfil Grafico:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=4, pady=(6, 0))
+        self.profile_var = tk.StringVar(value="balanced")
+        ttk.Combobox(opt, textvariable=self.profile_var, values=list(tm.GFX_PROFILES), state="readonly", width=16).grid(row=1, column=1, sticky="w", padx=4, pady=(6, 0))
+        b_tune = ttk.Button(opt, text="Aplicar Perfil FPS/Graficos", command=self.on_apply_profile)
+        b_tune.grid(row=1, column=2, columnspan=3, sticky="w", padx=4, pady=(6, 0))
 
         # Action buttons
         btns = ttk.Frame(self, padding=12)
@@ -90,7 +96,7 @@ class ArkTurboApp(tk.Tk):
         b_purge.pack(side="left", padx=4)
         b_restore = ttk.Button(btns, text="Restaurar Vanilla", command=self.on_restore)
         b_restore.pack(side="right", padx=4)
-        self._action_buttons = [b_opt, b_launch, b_toggle, b_verify, b_purge, b_restore]
+        self._action_buttons = [b_opt, b_launch, b_toggle, b_verify, b_purge, b_restore, b_tune]
 
         # Modules Treeview
         mid = ttk.Frame(self, padding=(12, 0))
@@ -215,6 +221,11 @@ class ArkTurboApp(tk.Tk):
                 self.log(f"[ERROR] {ex}")
 
         threading.Thread(target=run, daemon=True).start()
+
+    def on_apply_profile(self):
+        prof = self.profile_var.get()
+        self.log(f"[GUI] Aplicando perfil grafico/FPS '{prof}' (Engine.ini + Scalability.ini)...")
+        self._run_bg(lambda: (tm.apply_turbo_ini(profile=prof), self.log(f"[GUI] Perfil '{prof}' aplicado correctamente.")))
 
     def on_verify_paks(self):
         full = messagebox.askyesno(
