@@ -16,8 +16,14 @@ TURBO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TURBO_DIR))
 from arkpak import build_arkpak, verify_arkpak_sample
 from ini_tuner import apply_turbo_ini, restore_ini
+from paths import (
+    detect_ark_root,
+    get_default_vault_root,
+    get_default_pak_dir,
+    is_subpath,
+)
 
-ARK_ROOT = Path(os.environ.get("ARK_ROOT", r"D:\SteamLibrary\steamapps\common\ARK"))
+ARK_ROOT = detect_ark_root()
 ARK_SG = ARK_ROOT / "ShooterGame"
 ARK_BIN = ARK_SG / "Binaries" / "Win64"
 EXE_PATH = ARK_BIN / "ShooterGame.exe"
@@ -26,7 +32,8 @@ DLL_PATH = TURBO_DIR / "ark_turbo.dll"
 CLOSURE_JSON = TURBO_DIR / "theisland_closure.json"
 MANIFEST_JSON = TURBO_DIR / "turbo_manifest.json"
 CFG_PATH = TURBO_DIR / "ark_turbo.cfg"
-VAULT_ROOT = Path(os.environ.get("ARK_VAULT", r"D:\ARK_Vault"))
+VAULT_ROOT = get_default_vault_root(ARK_ROOT)
+DEFAULT_PAK_DIR = get_default_pak_dir(ARK_ROOT)
 
 OFFICIAL_MAP_MODS = {
     "LostIsland", "FjordurOfficial", "CrystalIsles",
@@ -56,8 +63,42 @@ class SYMBOL_INFO(ctypes.Structure):
     ]
 
 
+def get_exe_signature(exe_path: Path = EXE_PATH) -> tuple[int, int] | None:
+    """Return (TimeDateStamp, SizeOfImage) of ShooterGame.exe for safe hook validation."""
+    if not exe_path.is_file():
+        return None
+    try:
+        pe = pefile.PE(str(exe_path), fast_load=True)
+        return (int(pe.FILE_HEADER.TimeDateStamp), int(pe.OPTIONAL_HEADER.SizeOfImage))
+    except Exception:
+        return None
+
+
+def _rel_key(fp: Path) -> str:
+    return fp.relative_to(ARK_ROOT).as_posix().lower()
+
+
+def _closure_entry_to_rel_key(raw_path: str) -> str:
+    norm = raw_path.replace("\\", "/")
+    low = norm.lower()
+    for marker in ("/shootergame/", "/engine/"):
+        pos = low.find(marker)
+        if pos >= 0:
+            return low[pos + 1:]
+    return low.lstrip("/")
+
+
+def _closure_entry_to_path(raw_path: str) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute():
+        if p.exists():
+            return p
+        return ARK_ROOT / Path(_closure_entry_to_rel_key(raw_path))
+    return ARK_ROOT / p
+
+
 def resolve_ue4_hook_rvas() -> list[tuple[str, int, int]]:
-    """Resolve PlayMovie, WaitMovie, LoadMap RVAs from ShooterGame.pdb (or Vault copy)."""
+    """Resolve LoadMap + GObjLoaded/TArray::Add/AddUniqueImpl RVAs from ShooterGame.pdb (or Vault copy)."""
     pdb_dir = ARK_BIN if PDB_PATH.exists() else (VAULT_ROOT / "dev")
     if not (pdb_dir / "ShooterGame.pdb").exists():
         if MANIFEST_JSON.exists():
@@ -208,11 +249,18 @@ def remove_empty_dirs(root: Path):
             pass
 
 
-def get_dir_size(p: Path) -> int:
+def get_dir_size(p: Path, exclude: Path | None = None) -> int:
     if not p.exists():
         return 0
+    ex_res = exclude.resolve() if exclude and exclude.exists() else None
     tot = 0
-    for r, _, files in os.walk(p):
+    for r, dirs, files in os.walk(p):
+        if ex_res is not None:
+            rp = Path(r).resolve()
+            if rp == ex_res:
+                dirs.clear()
+                continue
+            dirs[:] = [d for d in dirs if (rp / d) != ex_res]
         for fn in files:
             try:
                 tot += os.path.getsize(os.path.join(r, fn))
@@ -221,14 +269,20 @@ def get_dir_size(p: Path) -> int:
     return tot
 
 
-def write_turbo_cfg(active_paks: list[Path], hook_rvas: list[tuple[str, int, int]], skip_movies: bool = False, cache_mb: int = 128):
+def write_turbo_cfg(
+    active_paks: list[Path],
+    hook_rvas: list[tuple[str, int, int]],
+    cache_mb: int = 256,
+    exe_sig: tuple[int, int] | None = None,
+):
     lines = [
         f"ARK_ROOT={ARK_ROOT}",
         f"LOG_PATH={TURBO_DIR / 'ark_turbo.log'}",
-        f"VFS_STRICT=1",
-        f"SKIP_MOVIES={1 if skip_movies else 0}",
+        "VFS_STRICT=1",
         f"CACHE_MB={cache_mb}",
     ]
+    if exe_sig is not None:
+        lines.append(f"EXE_SIG=0x{exe_sig[0]:08x}|0x{exe_sig[1]:08x}")
     for p in active_paks:
         if p.exists():
             lines.append(f"PAK={p}")
@@ -245,6 +299,7 @@ def cmd_optimize(
     clean_junk: bool = True,
     archive_inactive_mods: bool = True,
     compress_vault: bool = False,
+    cache_mb: int = 256,
     progress_cb=None,
 ):
     def log(msg: str):
@@ -258,18 +313,19 @@ def cmd_optimize(
     vault_mods.mkdir(parents=True, exist_ok=True)
     vault_raw = VAULT_ROOT / "raw_backup"
 
-    log("[1/6] Resolviendo simbolos PDB y orden de carga del profiler...")
+    log("[1/6] Resolviendo simbolos PDB, firma PE y orden de carga del profiler...")
+    exe_sig = get_exe_signature()
     hook_rvas = resolve_ue4_hook_rvas()
     prio = load_profiler_priority()
 
-    # Load DLC dependency closure if available
-    keep_dlc_set = set()
-    drop_dlc_map = {}
+    # Load DLC + official Mods dependency closure if available
+    keep_dlc_set: set[str] = set()
+    drop_dlc_map: dict[str, list[str]] = {}
     if CLOSURE_JSON.exists():
         cl = json.loads(CLOSURE_JSON.read_text(encoding="utf-8"))
-        keep_dlc_set = {str(Path(p)).lower() for p in cl.get("keep_dlc_paths", [])}
+        keep_dlc_set = {_closure_entry_to_rel_key(p) for p in cl.get("keep_dlc_paths", [])}
         drop_dlc_map = cl.get("drop_dlc_paths", {})
-        log(f"      Grafo de dependencias cargado: {len(keep_dlc_set):,} archivos DLC necesarios para TheIsland.")
+        log(f"      Grafo de dependencias cargado: {len(keep_dlc_set):,} archivos compartidos necesarios para TheIsland.")
     else:
         log("[WARN] No existe theisland_closure.json; no se podaran archivos internos de DLC (solo se comprimiran con Zstd).")
 
@@ -305,7 +361,10 @@ def cmd_optimize(
                 if name == "ShooterGame.pdb":
                     dev_dir = VAULT_ROOT / "dev"
                     dev_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(p), str(dev_dir / name))
+                    dst_pdb = dev_dir / name
+                    if dst_pdb.exists():
+                        dst_pdb.unlink()
+                    shutil.move(str(p), str(dst_pdb))
                 else:
                     junk_files.append(p)
         # 2f. Crash dumps
@@ -319,8 +378,9 @@ def cmd_optimize(
         move_to_vault(junk_files, VAULT_ROOT / "junk", keep_raw_backup)
         log(f"      Recorte basura limpia: {junk_freed / 1024**3:.2f} GB ({len(junk_files):,} archivos).")
 
-    # Step 3: Modular Official Map Mods & Workshop Mods
+    # Step 3: Modular Official Map Mods & Workshop Mods (preserving shared assets referenced by TheIsland!)
     modules_manifest = {}
+    shared_mod_files: list[Path] = []
     if archive_inactive_mods:
         log("[3/6] Modularizando mapas oficiales adicionales y mods de Workshop...")
         mods_dir = ARK_SG / "Content" / "Mods"
@@ -328,7 +388,13 @@ def cmd_optimize(
             for d in sorted(mods_dir.iterdir()):
                 if not d.is_dir():
                     continue
-                mod_files = [p for p in d.rglob("*") if p.is_file() and not p.name.lower().endswith(".sm4")]
+                all_mod_files = [p for p in d.rglob("*") if p.is_file() and not p.name.lower().endswith(".sm4")]
+                mod_files = []
+                for p in all_mod_files:
+                    if keep_dlc_set and _rel_key(p) in keep_dlc_set:
+                        shared_mod_files.append(p)
+                    else:
+                        mod_files.append(p)
                 mod_file_dot = mods_dir / f"{d.name}.mod"
                 if mod_file_dot.exists():
                     mod_files.append(mod_file_dot)
@@ -357,12 +423,20 @@ def cmd_optimize(
                         "raw_bytes": raw_b,
                         "pak_bytes": 0,
                     }
+        if shared_mod_files:
+            log(f"      Conservados {len(shared_mod_files):,} assets compartidos de Mods/* para core_shared_extra.arkpak.")
 
     # Step 4: Dependency-safe pruning of unreferenced DLC environment assets into modular packs
     if prune_dlc_unused and drop_dlc_map:
         log("[4/6] Separando assets de DLC no referenciados por TheIsland...")
         for dlc_name, str_paths in drop_dlc_map.items():
-            files = [Path(p) for p in str_paths if Path(p).exists() and not p.lower().endswith(".sm4")]
+            if dlc_name.lower() == "mods":
+                continue  # Already modularized per official map in Step 3
+            files = []
+            for p_str in str_paths:
+                fp = _closure_entry_to_path(p_str)
+                if fp.exists() and not fp.name.lower().endswith(".sm4"):
+                    files.append(fp)
             if not files:
                 continue
             raw_b = sum(f.stat().st_size for f in files)
@@ -389,13 +463,14 @@ def cmd_optimize(
                     "pak_bytes": 0,
                 }
 
-    # Step 5: Pack active Core + TheIsland + Shared DLC Closure into active Zstd .arkpak containers!
+    # Step 5: Pack active Core + TheIsland + Shared DLC/Mods Closure into active Zstd .arkpak containers!
     log("[5/6] Comprimiendo nucleo activo + TheIsland + dependencias compartidas en .arkpak Zstd...")
     buckets = {
         "core_seekfree": [],
         "map_theisland": [],
         "core_primalearth": [],
         "core_dlc_shared": [],
+        "core_shared_extra": list(shared_mod_files),
         "engine_content": [],
     }
 
@@ -413,28 +488,35 @@ def cmd_optimize(
 
     # Content
     ct_dir = ARK_SG / "Content"
-    for d in sorted(ct_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        dl = d.name.lower()
-        if dl in ("movies", "mods"):
-            continue
-        files = [p for p in d.rglob("*") if p.is_file() and not p.name.lower().endswith(".sm4")]
-        if dl == "maps":
-            for fp in files:
-                if "theisland" in str(fp).lower():
-                    buckets["map_theisland"].append(fp)
-                else:
-                    buckets["core_primalearth"].append(fp)
-        elif dl in DLC_DIRS:
-            if keep_dlc_set:
+    if ct_dir.exists():
+        for d in sorted(ct_dir.iterdir()):
+            if not d.is_dir():
+                continue
+            dl = d.name.lower()
+            if dl == "movies":
+                continue
+            if dl == "mods":
+                if not archive_inactive_mods and keep_dlc_set:
+                    for fp in d.rglob("*"):
+                        if fp.is_file() and not fp.name.lower().endswith(".sm4") and _rel_key(fp) in keep_dlc_set:
+                            buckets["core_shared_extra"].append(fp)
+                continue
+            files = [p for p in d.rglob("*") if p.is_file() and not p.name.lower().endswith(".sm4")]
+            if dl == "maps":
                 for fp in files:
-                    if str(fp).lower() in keep_dlc_set:
-                        buckets["core_dlc_shared"].append(fp)
+                    if "theisland" in str(fp).lower():
+                        buckets["map_theisland"].append(fp)
+                    else:
+                        buckets["core_primalearth"].append(fp)
+            elif dl in DLC_DIRS:
+                if keep_dlc_set:
+                    for fp in files:
+                        if _rel_key(fp) in keep_dlc_set:
+                            buckets["core_dlc_shared"].append(fp)
+                else:
+                    buckets["core_dlc_shared"].extend(files)
             else:
-                buckets["core_dlc_shared"].extend(files)
-        else:
-            buckets["core_primalearth"].extend(files)
+                buckets["core_primalearth"].extend(files)
 
     # Engine/Content (skip ICU/fonts if small? Keep all Engine/Content in engine_content.arkpak except ICU .res? Actually Engine/Content is small, pack it cleanly!)
     eng_ct = ARK_ROOT / "Engine" / "Content"
@@ -464,19 +546,23 @@ def cmd_optimize(
 
     # Step 6: Write config, manifest, and tune INIs
     log("[6/6] Generando ark_turbo.cfg y ajustando Engine.ini/GameUserSettings.ini...")
-    write_turbo_cfg(active_paks, hook_rvas, skip_movies=False, cache_mb=128)
+    write_turbo_cfg(active_paks, hook_rvas, cache_mb=cache_mb, exe_sig=exe_sig)
     apply_turbo_ini(vram_gb=4, reduce_stutters=True)
 
     manifest = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "ark_root": str(ARK_ROOT),
         "pak_dir": str(pak_dir),
         "vault_root": str(VAULT_ROOT),
+        "cache_mb": cache_mb,
+        "zstd_level": zstd_level,
+        "exe_sig": list(exe_sig) if exe_sig else None,
         "hook_rvas": hook_rvas,
         "modules": modules_manifest,
     }
     MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    active_ark_sz = get_dir_size(ARK_ROOT)
+    active_ark_sz = get_dir_size(ARK_ROOT, exclude=pak_dir if is_subpath(pak_dir, ARK_ROOT) else None)
     active_pak_sz = sum(p.stat().st_size for p in active_paks if p.exists())
     dt = time.perf_counter() - t0
     log(f"\n=== OPTIMIZACION COMPLETADA en {dt:.1f}s ===")
@@ -484,57 +570,100 @@ def cmd_optimize(
     log(f"  Paquetes activos ({pak_dir})       : {active_pak_sz / 1024**3:.2f} GB")
     log(f"  TOTAL ACTIVO PARA JUGAR THEISLAND  : {(active_ark_sz + active_pak_sz) / 1024**3:.2f} GB")
     if keep_raw_backup:
-        log(f"  Nota: Backup temporal guardado en {VAULT_ROOT}. Usa 'purge-vault' o el boton de la GUI tras probar el juego para liberar esos GB en D:\\.")
+        log(f"  Nota: Backup temporal guardado en {VAULT_ROOT}. Usa 'purge-vault' o el boton de la GUI tras probar el juego para liberar espacio.")
 
 
-def cmd_toggle_module(mod_name: str, enable: bool):
+def cmd_toggle_module(mod_name: str, enable: bool, progress_cb=None):
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
+
     if not MANIFEST_JSON.exists():
-        print("No manifest found. Run optimize first.")
+        log("No manifest found. Run optimize first.")
         return
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
     mods = manifest.get("modules", {})
     if mod_name not in mods:
-        print(f"Module '{mod_name}' not found. Available:")
+        log(f"Module '{mod_name}' not found. Available:")
         for k, v in sorted(mods.items()):
-            print(f"  {k:28s} | active={v['active']} | {v.get('pak_bytes', 0)/1048576:7.1f} MB | {v['type']}")
+            log(f"  {k:28s} | active={v['active']} | {v.get('pak_bytes', 0)/1048576:7.1f} MB | {v['type']}")
         return
 
     entry = mods[mod_name]
     pak_dir = Path(manifest["pak_dir"])
-    cur_pak = Path(entry["pak"])
-    vault_mods = VAULT_ROOT / "modules"
+    pak_str = entry.get("pak", "")
+    cur_pak = Path(pak_str) if pak_str else None
+    vault_root = Path(manifest.get("vault_root", str(VAULT_ROOT)))
+    vault_mods = vault_root / "modules"
+    zstd_level = int(manifest.get("zstd_level", 6))
+    cache_mb = int(manifest.get("cache_mb", 256))
+    raw_sig = manifest.get("exe_sig")
+    exe_sig = (int(raw_sig[0]), int(raw_sig[1])) if raw_sig and len(raw_sig) == 2 else get_exe_signature()
+
     if enable and not entry["active"]:
-        if not entry.get("pak") and entry.get("raw_dir") and Path(entry["raw_dir"]).exists():
+        if (not cur_pak or not cur_pak.exists()) and entry.get("raw_dir") and Path(entry["raw_dir"]).exists():
             # Pack on-demand from modules_raw!
             raw_dir = Path(entry["raw_dir"])
+            log(f"[PACK] Comprimiendo {mod_name} desde {raw_dir} (zstd={zstd_level})...")
             files = [p for p in raw_dir.rglob("*") if p.is_file()]
             dst = pak_dir / f"{mod_name}.arkpak"
-            info = build_arkpak(files, raw_dir, dst, zstd_level=6)
+            info = build_arkpak(files, raw_dir, dst, zstd_level=zstd_level)
             assert verify_arkpak_sample(dst, 15)
             entry.update(info or {})
-        else:
+        elif cur_pak and cur_pak.exists():
             dst = pak_dir / cur_pak.name
+            if cur_pak != dst:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(cur_pak), str(dst))
+        else:
+            log(f"[ERR] No se encontraron datos para activar el modulo '{mod_name}' (ni .arkpak ni raw_dir).")
+            return
+        entry["pak"] = str(dst)
+        entry["active"] = True
+        log(f"[ON] Enabled module {mod_name} -> {dst}")
+    elif not enable and entry["active"]:
+        if entry["type"] == "core_active":
+            log("[WARN] Cannot disable core_active module.")
+            return
+        if cur_pak:
+            dst = vault_mods / cur_pak.name
             if cur_pak.exists() and cur_pak != dst:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(cur_pak), str(dst))
-        entry["pak"] = str(dst)
-        entry["active"] = True
-        print(f"[ON] Enabled module {mod_name} -> {dst}")
-    elif not enable and entry["active"]:
-        if entry["type"] == "core_active":
-            print("[WARN] Cannot disable core_active module.")
-            return
-        dst = vault_mods / cur_pak.name
-        if cur_pak.exists() and cur_pak != dst:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(cur_pak), str(dst))
-        entry["pak"] = str(dst)
+            entry["pak"] = str(dst)
         entry["active"] = False
-        print(f"[OFF] Disabled module {mod_name} -> {dst}")
+        log(f"[OFF] Disabled module {mod_name}")
 
-    active_paks = [Path(v["pak"]) for v in mods.values() if v["active"]]
+    active_paks = [Path(v["pak"]) for v in mods.values() if v["active"] and v.get("pak")]
     hook_rvas = [tuple(x) for x in manifest.get("hook_rvas", [])]
-    write_turbo_cfg(active_paks, hook_rvas)
+    write_turbo_cfg(active_paks, hook_rvas, cache_mb=cache_mb, exe_sig=exe_sig)
+    MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _sync_hooks_if_exe_updated():
+    """Verify ShooterGame.exe PE signature before launching; refresh RVAs if updated and PDB exists."""
+    cur_sig = get_exe_signature()
+    if cur_sig is None or not MANIFEST_JSON.exists():
+        return
+    manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+    saved_sig = manifest.get("exe_sig")
+    if saved_sig and len(saved_sig) == 2 and (int(saved_sig[0]), int(saved_sig[1])) == cur_sig:
+        # Ensure EXE_SIG is present in ark_turbo.cfg too
+        if CFG_PATH.exists() and "EXE_SIG=" not in CFG_PATH.read_text(encoding="utf-8", errors="ignore"):
+            active_paks = [Path(v["pak"]) for v in manifest.get("modules", {}).values() if v.get("active") and v.get("pak")]
+            hook_rvas = [tuple(x) for x in manifest.get("hook_rvas", [])]
+            write_turbo_cfg(active_paks, hook_rvas, cache_mb=int(manifest.get("cache_mb", 256)), exe_sig=cur_sig)
+        return
+
+    print(f"[INFO] Verificando firma PE de ShooterGame.exe (0x{cur_sig[0]:08x}|0x{cur_sig[1]:08x})...")
+    new_rvas = resolve_ue4_hook_rvas()
+    if new_rvas:
+        manifest["hook_rvas"] = new_rvas
+    manifest["exe_sig"] = list(cur_sig)
+    active_paks = [Path(v["pak"]) for v in manifest.get("modules", {}).values() if v.get("active") and v.get("pak")]
+    write_turbo_cfg(active_paks, [tuple(x) for x in manifest.get("hook_rvas", [])],
+                    cache_mb=int(manifest.get("cache_mb", 256)), exe_sig=cur_sig)
     MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
@@ -543,6 +672,7 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True):
         raise FileNotFoundError(f"Missing {DLL_PATH}")
     if not CFG_PATH.exists():
         raise FileNotFoundError(f"Missing {CFG_PATH}. Run optimize first.")
+    _sync_hooks_if_exe_updated()
 
     class STARTUPINFOW(ctypes.Structure):
         _fields_ = [
@@ -576,6 +706,8 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True):
     k32.CreateProcessW.restype = wt.BOOL
     k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
     k32.VirtualAllocEx.restype = ctypes.c_void_p
+    k32.VirtualFreeEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD]
+    k32.VirtualFreeEx.restype = wt.BOOL
     k32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
     k32.WriteProcessMemory.restype = wt.BOOL
     k32.CreateRemoteThread.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
@@ -586,8 +718,12 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True):
     k32.GetProcAddress.restype = ctypes.c_void_p
     k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
     k32.WaitForSingleObject.restype = wt.DWORD
+    k32.GetExitCodeThread.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.GetExitCodeThread.restype = wt.BOOL
     k32.ResumeThread.argtypes = [wt.HANDLE]
     k32.ResumeThread.restype = wt.DWORD
+    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    k32.TerminateProcess.restype = wt.BOOL
 
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(STARTUPINFOW)
@@ -596,15 +732,44 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True):
     if not k32.CreateProcessW(str(EXE_PATH), cmd_buf, None, None, False, 0x00000004, None, str(ARK_BIN), ctypes.byref(si), ctypes.byref(pi)):
         raise RuntimeError(f"CreateProcessW failed: {ctypes.get_last_error()}")
 
-    dll_bytes = (str(DLL_PATH) + "\0").encode("utf-16-le")
-    rmem = k32.VirtualAllocEx(pi.hProcess, None, len(dll_bytes), 0x3000, 0x04)
-    written = ctypes.c_size_t(0)
-    k32.WriteProcessMemory(pi.hProcess, rmem, dll_bytes, len(dll_bytes), ctypes.byref(written))
-    p_ll = k32.GetProcAddress(k32.GetModuleHandleW("kernel32.dll"), b"LoadLibraryW")
-    ht = k32.CreateRemoteThread(pi.hProcess, None, 0, p_ll, rmem, 0, None)
-    k32.WaitForSingleObject(ht, 15000)
-    k32.CloseHandle(ht)
-    k32.ResumeThread(pi.hThread)
+    rmem = None
+    ht = None
+    try:
+        dll_bytes = (str(DLL_PATH) + "\0").encode("utf-16-le")
+        rmem = k32.VirtualAllocEx(pi.hProcess, None, len(dll_bytes), 0x3000, 0x04)
+        if not rmem:
+            raise RuntimeError(f"VirtualAllocEx failed: {ctypes.get_last_error()}")
+        written = ctypes.c_size_t(0)
+        if not k32.WriteProcessMemory(pi.hProcess, rmem, dll_bytes, len(dll_bytes), ctypes.byref(written)) or written.value != len(dll_bytes):
+            raise RuntimeError(f"WriteProcessMemory failed: {ctypes.get_last_error()}")
+        p_ll = k32.GetProcAddress(k32.GetModuleHandleW("kernel32.dll"), b"LoadLibraryW")
+        if not p_ll:
+            raise RuntimeError(f"GetProcAddress(LoadLibraryW) failed: {ctypes.get_last_error()}")
+        ht = k32.CreateRemoteThread(pi.hProcess, None, 0, p_ll, rmem, 0, None)
+        if not ht:
+            raise RuntimeError(f"CreateRemoteThread failed: {ctypes.get_last_error()}")
+        wait_res = k32.WaitForSingleObject(ht, 30000)
+        if wait_res != 0:
+            raise RuntimeError(f"Injected LoadLibraryW did not finish cleanly (wait_res=0x{wait_res:x})")
+        exit_code = wt.DWORD(0)
+        if k32.GetExitCodeThread(ht, ctypes.byref(exit_code)) and exit_code.value == 0:
+            print("[WARN] LoadLibraryW returned low-32=0; verifica turbo/ark_turbo.log para confirmar que ark_turbo.dll cargo.")
+        k32.CloseHandle(ht)
+        ht = None
+        k32.VirtualFreeEx(pi.hProcess, rmem, 0, 0x8000)  # MEM_RELEASE
+        rmem = None
+        if k32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+            raise RuntimeError(f"ResumeThread failed: {ctypes.get_last_error()}")
+    except Exception:
+        if ht:
+            k32.CloseHandle(ht)
+        if rmem:
+            k32.VirtualFreeEx(pi.hProcess, rmem, 0, 0x8000)
+        k32.TerminateProcess(pi.hProcess, 1)
+        k32.CloseHandle(pi.hThread)
+        k32.CloseHandle(pi.hProcess)
+        raise
+
     print(f"[LAUNCH] ShooterGame.exe PID {pi.dwProcessId} running with ARK TurboSlim VFS.")
 
     if wait_exit:
@@ -614,27 +779,45 @@ def cmd_launch(extra_args: list[str], wait_exit: bool = True):
     return pi.dwProcessId
 
 
-def cmd_purge_vault(keep_modules: bool = True):
-    """Delete raw_backup & junk (and optionally modules) from D:\\ARK_Vault to reclaim disk space."""
+def cmd_purge_vault(keep_modules: bool = True, progress_cb=None):
+    """Delete raw_backup & junk (and optionally modules) from VAULT_ROOT to reclaim disk space."""
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
+
     for sub in ("raw_backup", "junk"):
         p = VAULT_ROOT / sub
         if p.exists():
             sz = get_dir_size(p)
             shutil.rmtree(p, ignore_errors=True)
-            print(f"[PURGE] Deleted {p} ({sz / 1024**3:.2f} GB freed).")
+            log(f"[PURGE] Deleted {p} ({sz / 1024**3:.2f} GB freed).")
     if not keep_modules:
         for msub in ("modules", "modules_raw"):
             p = VAULT_ROOT / msub
             if p.exists():
                 sz = get_dir_size(p)
                 shutil.rmtree(p, ignore_errors=True)
-                print(f"[PURGE] Deleted {p} ({sz / 1024**3:.2f} GB freed).")
+                log(f"[PURGE] Deleted {p} ({sz / 1024**3:.2f} GB freed).")
 
 
-def cmd_restore():
-    """Restore raw files from D:\\ARK_Vault\\raw_backup + junk + modules_raw + dev PDB + INIs back to vanilla."""
+def cmd_restore(force: bool = False, progress_cb=None):
+    """Restore raw files from VAULT_ROOT back to vanilla."""
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
+
+    raw_backup = VAULT_ROOT / "raw_backup"
+    if not raw_backup.exists() and not force:
+        msg = (f"[WARN] No existe {raw_backup} (probablemente ejecutaste 'purge-vault' o '--no-backup'). "
+               "Restaurar ahora dejaria el juego incompleto. Usa Steam -> 'Verificar integridad de los archivos' "
+               "para volver a Vanilla, o pasa '--force' si solo quieres devolver los modulos restantes del Vault.")
+        log(msg)
+        return False
+
     restore_ini()
-    restore_roots = [VAULT_ROOT / "raw_backup", VAULT_ROOT / "junk"]
+    restore_roots = [raw_backup, VAULT_ROOT / "junk"]
     mod_raw = VAULT_ROOT / "modules_raw"
     if mod_raw.exists():
         restore_roots.extend(d for d in mod_raw.iterdir() if d.is_dir())
@@ -650,18 +833,24 @@ def cmd_restore():
     pdb_bak = VAULT_ROOT / "dev" / "ShooterGame.pdb"
     if pdb_bak.exists():
         shutil.move(str(pdb_bak), str(PDB_PATH))
-    print("[RESTORE] Vanilla files restored.")
+    log("[RESTORE] Vanilla files restored.")
+    return True
 
 
 def cmd_status():
-    ark_sz = get_dir_size(ARK_ROOT)
-    vault_sz = get_dir_size(VAULT_ROOT)
-    print(f"ARK Dir ({ARK_ROOT}) : {ark_sz / 1024**3:.2f} GB")
-    print(f"Vault   ({VAULT_ROOT}) : {vault_sz / 1024**3:.2f} GB")
+    pak_dir = DEFAULT_PAK_DIR
+    m = None
     if MANIFEST_JSON.exists():
         m = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
-        pak_dir = Path(m["pak_dir"])
-        print(f"Pak Dir ({pak_dir}) : {get_dir_size(pak_dir) / 1024**3:.2f} GB")
+        pak_dir = Path(m.get("pak_dir", str(DEFAULT_PAK_DIR)))
+    ark_sz = get_dir_size(ARK_ROOT, exclude=pak_dir if is_subpath(pak_dir, ARK_ROOT) else None)
+    pak_sz = get_dir_size(pak_dir)
+    vault_sz = get_dir_size(VAULT_ROOT)
+    print(f"ARK Dir ({ARK_ROOT}) : {ark_sz / 1024**3:.2f} GB")
+    print(f"Pak Dir ({pak_dir}) : {pak_sz / 1024**3:.2f} GB")
+    print(f"Total Activo         : {(ark_sz + pak_sz) / 1024**3:.2f} GB")
+    print(f"Vault   ({VAULT_ROOT}) : {vault_sz / 1024**3:.2f} GB")
+    if m:
         print("\nModules:")
         for k, v in sorted(m.get("modules", {}).items()):
             print(f"  [{'ON ' if v['active'] else 'OFF'}] {k:28s} | {v.get('pak_bytes', 0)/1048576:8.1f} MB | {v['type']}")
@@ -672,8 +861,9 @@ if __name__ == "__main__":
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_opt = sub.add_parser("optimize", help="Optimize & pack ARK into modular Zstd .arkpak containers")
-    p_opt.add_argument("--pak-dir", default=os.environ.get("ARK_PAK_DIR", r"C:\ARK_TurboPaks"), help="Target directory for active .arkpak files (default SSD C:\\ARK_TurboPaks)")
+    p_opt.add_argument("--pak-dir", default=str(DEFAULT_PAK_DIR), help="Target directory for active .arkpak files (default: <ARK_ROOT>\\_TurboPaks on the same drive)")
     p_opt.add_argument("--zstd-level", type=int, default=6)
+    p_opt.add_argument("--cache-mb", type=int, default=256)
     p_opt.add_argument("--no-backup", action="store_true", help="Do not move raw files to raw_backup (deletes packed raw files after verify)")
     p_opt.add_argument("--compress-vault", action="store_true", help="Also Zstd-compress inactive maps/DLCs into Vault .arkpak files")
 
@@ -689,12 +879,13 @@ if __name__ == "__main__":
     p_purge = sub.add_parser("purge-vault", help="Delete raw_backup and junk in Vault to free GB")
     p_purge.add_argument("--all", action="store_true", help="Also delete disabled map/mod .arkpak modules")
 
-    sub.add_parser("restore", help="Restore ARK back to vanilla loose files")
+    p_rest = sub.add_parser("restore", help="Restore ARK back to vanilla loose files")
+    p_rest.add_argument("--force", action="store_true", help="Force partial restore even if raw_backup was purged")
     sub.add_parser("status", help="Show disk footprint and module status")
 
     args = ap.parse_args()
     if args.cmd == "optimize":
-        cmd_optimize(Path(args.pak_dir), zstd_level=args.zstd_level, keep_raw_backup=not args.no_backup, compress_vault=args.compress_vault)
+        cmd_optimize(Path(args.pak_dir), zstd_level=args.zstd_level, keep_raw_backup=not args.no_backup, compress_vault=args.compress_vault, cache_mb=args.cache_mb)
     elif args.cmd == "launch":
         cmd_launch(args.extra, wait_exit=not args.no_wait)
     elif args.cmd == "enable":
@@ -704,6 +895,6 @@ if __name__ == "__main__":
     elif args.cmd == "purge-vault":
         cmd_purge_vault(keep_modules=not args.all)
     elif args.cmd == "restore":
-        cmd_restore()
+        cmd_restore(force=args.force)
     elif args.cmd == "status":
         cmd_status()

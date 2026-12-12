@@ -18,13 +18,14 @@ $ZSrcs = @(
     "$ZDir\common\xxhash.c",
     "$ZDir\common\zstd_common.c",
     "$ZDir\decompress\huf_decompress.c",
+    "$ZDir\decompress\huf_decompress_amd64.S",
     "$ZDir\decompress\zstd_ddict.c",
     "$ZDir\decompress\zstd_decompress.c",
     "$ZDir\decompress\zstd_decompress_block.c"
 )
 
 Write-Host "[1/2] Compilando turbo\ark_turbo.dll..." -ForegroundColor Cyan
-& $Py -m ziglang cc -shared -O3 -DZSTD_DISABLE_ASM `
+& $Py -m ziglang cc -shared -O3 `
     -I $ZDir -I "$ZDir\common" `
     -Wall -Wno-unused-function -target x86_64-windows-gnu `
     (Join-Path $Root "turbo\ark_turbo.c") @ZSrcs `

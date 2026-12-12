@@ -1,10 +1,14 @@
-import os
+import sys
 import shutil
 from pathlib import Path
 
-ARK_ROOT = Path(os.environ.get("ARK_ROOT", r"D:\SteamLibrary\steamapps\common\ARK"))
+TURBO_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TURBO_DIR))
+from paths import detect_ark_root, get_default_vault_root
+
+ARK_ROOT = detect_ark_root()
 CFG_DIR = ARK_ROOT / "ShooterGame" / "Saved" / "Config" / "WindowsNoEditor"
-BACKUP_DIR = Path(os.environ.get("ARK_VAULT", r"D:\ARK_Vault")) / "backup_configs"
+BACKUP_DIR = get_default_vault_root(ARK_ROOT) / "backup_configs"
 
 
 def backup_configs():
@@ -69,9 +73,9 @@ def apply_turbo_ini(vram_gb: int = 4, reduce_stutters: bool = True):
 
     pool_mb = 2400 if vram_gb <= 4 else 4000
     upsert_ini_section(engine_ini, "[/Script/Engine.Engine]", {
-        "AsyncLoadingTimeLimit": "50.000000",
-        "bAsyncLoadingUseFullTimeLimit": "True",
-        "PriorityAsyncLoadingExtraTime": "50.000000",
+        "AsyncLoadingTimeLimit": "18.000000",
+        "bAsyncLoadingUseFullTimeLimit": "False",
+        "PriorityAsyncLoadingExtraTime": "10.000000",
         "TimeBetweenPurgingPendingKillObjects": "60",
         "LevelStreamingActorsUpdateTimeLimit": "15.0",
     })
@@ -96,7 +100,7 @@ def apply_turbo_ini(vram_gb: int = 4, reduce_stutters: bool = True):
             "bUseDistanceFieldAmbientOcclusion": "False",
             "TrueSkyQuality": "0.000000",
         })
-    print(f"[INI] Applied TurboSlim Engine/Streaming tuning (PoolSize={pool_mb}MB, AsyncLoadingTimeLimit=50ms).")
+    print(f"[INI] Applied TurboSlim Engine/Streaming tuning (PoolSize={pool_mb}MB, AsyncLoadingTimeLimit=18ms).")
 
 
 def restore_ini():
@@ -105,3 +109,7 @@ def restore_ini():
         if bak.exists():
             shutil.copy2(bak, CFG_DIR / name)
     print("[INI] Restored original INI backups.")
+
+
+if __name__ == "__main__":
+    apply_turbo_ini(vram_gb=4, reduce_stutters=True)

@@ -13,14 +13,16 @@
 // ============================================================================
 
 #define MAX_PAKS        32
+#define PAK_IO_HANDLES  4        // concurrent read handles per mounted .arkpak
 #define VHANDLE_CHUNK   4096
 #define VHANDLE_CHUNKS  256      // up to 1,048,575 concurrent VFS handles
 #define MAX_FINDERS     4096
 #define DEFAULT_CACHE_SLOTS 512  // 512 * 256 KB = 128 MB decompressed cache
 #define BLOCK_SIZE_STD  262144U
 #define VHANDLE_TAG     0x7A000000ULL
-#define VHANDLE_MASK    0xFFF00000ULL
+#define VHANDLE_MASK    (~0xFFFFFULL)
 #define VFIND_TAG       0x7B000000ULL
+#define VFIND_MASK      (~0xFFFFULL)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -56,8 +58,9 @@ typedef struct {
 #pragma pack(pop)
 
 typedef struct {
-    HANDLE           hFile;
-    CRITICAL_SECTION io_cs;
+    HANDLE           io_handles[PAK_IO_HANDLES];
+    SRWLOCK          io_locks[PAK_IO_HANDLES];
+    uint32_t         num_io_handles;
     uint32_t         block_size;
     uint64_t         num_files;
     uint64_t         num_blocks;
@@ -91,55 +94,75 @@ typedef struct {
 } StringHashSet;
 
 typedef struct {
-    bool     active;
-    uint32_t file_idx;
-    uint64_t pos;
-    CRITICAL_SECTION cs;
+    volatile LONG active;
+    uint32_t      file_idx;
+    uint32_t      next_free;
+    uint64_t      pos;
+    SRWLOCK       lock;
 } VHandle;
 
 typedef struct {
     bool     active;
     HANDLE   real_find;
     bool     real_done;
-    WIN32_FIND_DATAW real_data;
+    // Lowercase UTF-8 names already emitted by real_find for full deduplication
+    char**   real_seen;
+    size_t   real_seen_cnt;
+    size_t   real_seen_cap;
     // Virtual match list
-    wchar_t  dir_rel_w[260];
-    wchar_t  pattern_w[128];
-    uint32_t* v_indices; // sorted indices or directory names? We store UTF-16 names
     wchar_t** v_names;
+    char**    v_names_u8;
     bool*     v_is_dir;
     uint64_t* v_sizes;
     size_t    v_count;
     size_t    v_cursor;
 } VFindHandle;
 
-// LRU Block Cache
+// O(1) Hash-Indexed CLOCK Block Cache + Per-Thread Zstd Decompression State
 typedef struct {
-    uint64_t key;       // (pak_id << 32) | block_idx, UINT64_MAX = empty
-    uint32_t raw_size;
-    uint64_t lru_tick;
-    uint8_t* data;
+    uint64_t      key;       // (pak_id << 32) | block_idx, UINT64_MAX = empty
+    uint32_t      raw_size;
+    volatile LONG ref_bit;   // CLOCK second-chance bit (0 or 1)
+    uint8_t*      data;
 } CacheSlot;
+
+typedef struct {
+    ZSTD_DCtx* dctx;
+    uint8_t*   comp_buf;
+    size_t     comp_cap;
+    uint8_t*   raw_buf;
+    size_t     raw_cap;
+} ThreadDecompState;
 
 // Globals
 static MountedPak    g_paks[MAX_PAKS];
 static uint32_t      g_num_paks = 0;
 static VfsFileTable  g_vfs = {0};
-static uint32_t*     g_sorted_file_idx = NULL; // sorted lexicographically by rel_path
+static uint32_t*     g_sorted_file_idx = NULL; // deduplicated & sorted lexicographically by rel_path
+static size_t        g_sorted_file_count = 0;
 static StringHashSet g_dirs = {0};
 static StringHashSet g_phys_files = {0};
+static SRWLOCK       g_phys_lock = SRWLOCK_INIT;
 
 static VHandle*      g_vhandle_chunks[VHANDLE_CHUNKS] = {0};
-static uint32_t      g_vhandle_num_chunks = 0;
+static volatile LONG g_vhandle_num_chunks = 0;
+static uint32_t      g_vhandle_free_head = UINT32_MAX;
+static uint32_t      g_vhandle_next_fresh = 0;
+static uint32_t      g_vhandle_active_cnt = 0;
 static uint32_t      g_vhandle_peak = 0;
 static SRWLOCK       g_vhandle_lock = SRWLOCK_INIT;
 static VFindHandle   g_vfinds[MAX_FINDERS];
 static SRWLOCK       g_vfind_lock = SRWLOCK_INIT;
 
 static CacheSlot*    g_cache = NULL;
+static uint32_t*     g_cache_ht = NULL;      // open-addressing hash table: stores slot_idx + 1 (0 = empty)
+static size_t        g_cache_ht_mask = 0;
+static size_t        g_cache_clock_hand = 0;
+static size_t        g_cache_mb = 256;
 static size_t        g_cache_slots = DEFAULT_CACHE_SLOTS;
+static uint32_t      g_cache_block_size = BLOCK_SIZE_STD;
 static SRWLOCK       g_cache_lock = SRWLOCK_INIT;
-static volatile LONG64 g_lru_clock = 1;
+static DWORD         g_tls_decomp = TLS_OUT_OF_INDEXES;
 
 static wchar_t       g_ark_root_w[MAX_PATH] = {0};
 static char          g_ark_root_norm[MAX_PATH] = {0};
@@ -147,8 +170,12 @@ static size_t        g_ark_root_norm_len = 0;
 static wchar_t       g_cwd_w[MAX_PATH] = {0};
 static wchar_t       g_log_path[MAX_PATH] = {0};
 static bool          g_vfs_strict = true;
-static bool          g_skip_movies = true;
 static bool          g_debug_log = false;
+static bool          g_hook_sig_mismatch = false;
+static uint32_t      g_cfg_exe_ts = 0;
+static uint32_t      g_cfg_exe_soi = 0;
+static uint32_t      g_cur_exe_ts = 0;
+static uint32_t      g_cur_exe_soi = 0;
 
 // Stats
 static LARGE_INTEGER g_qpc_freq, g_qpc_start;
@@ -317,6 +344,8 @@ static bool normalize_to_ark_rel(const wchar_t* in, char* out_rel, size_t out_ca
 
     if (g_ark_root_norm_len == 0) return false;
     if (_strnicmp(clean, g_ark_root_norm, g_ark_root_norm_len) != 0) return false;
+    char boundary = clean[g_ark_root_norm_len];
+    if (boundary != '/' && boundary != '\0') return false;
 
     const char* rel = clean + g_ark_root_norm_len;
     while (*rel == '/') rel++;
@@ -350,55 +379,106 @@ static int cmp_file_idx_by_path(const void* a, const void* b) {
     return strcmp(g_vfs.files[ia].rel_path, g_vfs.files[ib].rel_path);
 }
 
+static bool phys_has_file(const char* rel, uint64_t h) {
+    AcquireSRWLockShared(&g_phys_lock);
+    bool has = strset_has(&g_phys_files, rel, h);
+    ReleaseSRWLockShared(&g_phys_lock);
+    return has;
+}
+
+static void phys_add_file(const char* rel) {
+    AcquireSRWLockExclusive(&g_phys_lock);
+    strset_add(&g_phys_files, rel);
+    ReleaseSRWLockExclusive(&g_phys_lock);
+}
+
+static bool read_exact_at(HANDLE hf, uint64_t offset, void* dst, uint64_t len) {
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(hf, li, NULL, FILE_BEGIN)) return false;
+    uint8_t* p = (uint8_t*)dst;
+    uint64_t rem = len;
+    while (rem > 0) {
+        DWORD chunk = rem > 0x40000000ULL ? 0x40000000U : (DWORD)rem;
+        DWORD nr = 0;
+        if (!ReadFile(hf, p, chunk, &nr, NULL) || nr == 0) return false;
+        p += nr;
+        rem -= nr;
+    }
+    return true;
+}
+
 static void mount_all_paks_and_build_index(void) {
     if (g_num_paks == 0) return;
 
+    g_cache_block_size = BLOCK_SIZE_STD;
+
     for (uint32_t p = 0; p < g_num_paks; p++) {
         MountedPak* mp = &g_paks[p];
-        InitializeCriticalSection(&mp->io_cs);
-        mp->hFile = CreateFileW(mp->pak_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+        mp->num_io_handles = 0;
+        for (uint32_t h = 0; h < PAK_IO_HANDLES; h++) {
+            mp->io_handles[h] = INVALID_HANDLE_VALUE;
+            InitializeSRWLock(&mp->io_locks[h]);
+        }
+        HANDLE h0 = CreateFileW(mp->pak_path, GENERIC_READ, FILE_SHARE_READ, NULL,
                                 OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-        if (mp->hFile == INVALID_HANDLE_VALUE) {
+        if (h0 == INVALID_HANDLE_VALUE) {
             write_log("[ERR] Failed to open pak %S (err=%lu)\n", mp->pak_path, GetLastError());
             continue;
         }
         ArkPakHeader hdr = {0};
         DWORD nr = 0;
-        if (!ReadFile(mp->hFile, &hdr, sizeof(hdr), &nr, NULL) || nr != sizeof(hdr) ||
-            memcmp(hdr.magic, "ARKP", 4) != 0 || hdr.version != 1) {
+        if (!ReadFile(h0, &hdr, sizeof(hdr), &nr, NULL) || nr != sizeof(hdr) ||
+            memcmp(hdr.magic, "ARKP", 4) != 0 || hdr.version != 1 || hdr.block_size == 0) {
             write_log("[ERR] Invalid pak header %S\n", mp->pak_path);
-            CloseHandle(mp->hFile);
-            mp->hFile = INVALID_HANDLE_VALUE;
+            CloseHandle(h0);
             continue;
         }
         mp->block_size = hdr.block_size;
         mp->num_files  = hdr.num_files;
         mp->num_blocks = hdr.num_blocks;
+        if (hdr.block_size > g_cache_block_size) g_cache_block_size = hdr.block_size;
 
-        ArkPakFileRec* frecs = (ArkPakFileRec*)malloc((size_t)hdr.num_files * sizeof(ArkPakFileRec));
-        mp->blocks = (ArkPakBlock*)malloc((size_t)hdr.num_blocks * sizeof(ArkPakBlock));
-        uint8_t* str_comp = (uint8_t*)malloc((size_t)hdr.strings_comp_size);
+        size_t frecs_bytes = (size_t)hdr.num_files * sizeof(ArkPakFileRec);
+        size_t blocks_bytes = (size_t)hdr.num_blocks * sizeof(ArkPakBlock);
+        ArkPakFileRec* frecs = frecs_bytes ? (ArkPakFileRec*)malloc(frecs_bytes) : NULL;
+        mp->blocks = blocks_bytes ? (ArkPakBlock*)malloc(blocks_bytes) : NULL;
+        uint8_t* str_comp = hdr.strings_comp_size ? (uint8_t*)malloc((size_t)hdr.strings_comp_size) : NULL;
         mp->strings = (char*)malloc((size_t)hdr.strings_raw_size + 1);
 
-        LARGE_INTEGER li;
-        li.QuadPart = (LONGLONG)hdr.files_offset;
-        SetFilePointerEx(mp->hFile, li, NULL, FILE_BEGIN);
-        ReadFile(mp->hFile, frecs, (DWORD)(hdr.num_files * sizeof(ArkPakFileRec)), &nr, NULL);
-
-        li.QuadPart = (LONGLONG)hdr.blocks_offset;
-        SetFilePointerEx(mp->hFile, li, NULL, FILE_BEGIN);
-        ReadFile(mp->hFile, mp->blocks, (DWORD)(hdr.num_blocks * sizeof(ArkPakBlock)), &nr, NULL);
-
-        li.QuadPart = (LONGLONG)hdr.strings_offset;
-        SetFilePointerEx(mp->hFile, li, NULL, FILE_BEGIN);
-        ReadFile(mp->hFile, str_comp, (DWORD)hdr.strings_comp_size, &nr, NULL);
-
-        size_t dres = ZSTD_decompress(mp->strings, (size_t)hdr.strings_raw_size, str_comp, (size_t)hdr.strings_comp_size);
-        free(str_comp);
-        if (ZSTD_isError(dres)) {
-            write_log("[ERR] ZSTD strings decompress failed in %S\n", mp->pak_path);
-            free(frecs);
+        if ((frecs_bytes && !frecs) || (blocks_bytes && !mp->blocks) ||
+            (hdr.strings_comp_size && !str_comp) || !mp->strings) {
+            write_log("[ERR] Out of memory mounting pak %S\n", mp->pak_path);
+            free(frecs); free(mp->blocks); free(str_comp); free(mp->strings);
+            mp->blocks = NULL; mp->strings = NULL;
+            CloseHandle(h0);
             continue;
+        }
+
+        bool io_ok = true;
+        if (frecs_bytes && !read_exact_at(h0, hdr.files_offset, frecs, frecs_bytes)) io_ok = false;
+        if (io_ok && blocks_bytes && !read_exact_at(h0, hdr.blocks_offset, mp->blocks, blocks_bytes)) io_ok = false;
+        if (io_ok && hdr.strings_comp_size && !read_exact_at(h0, hdr.strings_offset, str_comp, hdr.strings_comp_size)) io_ok = false;
+        if (!io_ok) {
+            write_log("[ERR] Truncated/unreadable index in pak %S\n", mp->pak_path);
+            free(frecs); free(mp->blocks); free(str_comp); free(mp->strings);
+            mp->blocks = NULL; mp->strings = NULL;
+            CloseHandle(h0);
+            continue;
+        }
+
+        if (hdr.strings_raw_size > 0) {
+            size_t dres = ZSTD_decompress(mp->strings, (size_t)hdr.strings_raw_size, str_comp, (size_t)hdr.strings_comp_size);
+            free(str_comp);
+            if (ZSTD_isError(dres) || dres != (size_t)hdr.strings_raw_size) {
+                write_log("[ERR] ZSTD strings decompress failed in %S\n", mp->pak_path);
+                free(frecs); free(mp->blocks); free(mp->strings);
+                mp->blocks = NULL; mp->strings = NULL;
+                CloseHandle(h0);
+                continue;
+            }
+        } else {
+            free(str_comp);
         }
         mp->strings[hdr.strings_raw_size] = 0;
 
@@ -407,10 +487,31 @@ static void mount_all_paks_and_build_index(void) {
         if (need > g_vfs.cap) {
             size_t new_cap = g_vfs.cap ? g_vfs.cap : 65536;
             while (new_cap < need) new_cap *= 2;
-            g_vfs.files = (VfsFile*)realloc(g_vfs.files, new_cap * sizeof(VfsFile));
+            VfsFile* nf = (VfsFile*)realloc(g_vfs.files, new_cap * sizeof(VfsFile));
+            if (!nf) {
+                write_log("[ERR] Out of memory growing VFS table for %S\n", mp->pak_path);
+                free(frecs); free(mp->blocks); free(mp->strings);
+                mp->blocks = NULL; mp->strings = NULL;
+                CloseHandle(h0);
+                continue;
+            }
+            g_vfs.files = nf;
             g_vfs.cap = new_cap;
         }
+
+        // Open parallel read handles for concurrent SSD I/O on this pak
+        mp->io_handles[0] = h0;
+        mp->num_io_handles = 1;
+        for (uint32_t h = 1; h < PAK_IO_HANDLES; h++) {
+            HANDLE hx = CreateFileW(mp->pak_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                                    OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+            if (hx != INVALID_HANDLE_VALUE) {
+                mp->io_handles[mp->num_io_handles++] = hx;
+            }
+        }
+
         for (uint64_t i = 0; i < hdr.num_files; i++) {
+            if (frecs[i].path_off >= hdr.strings_raw_size) continue;
             const char* rpath = mp->strings + frecs[i].path_off;
             VfsFile* vf = &g_vfs.files[g_vfs.count++];
             vf->hash = fnv1a_64(rpath);
@@ -420,11 +521,12 @@ static void mount_all_paks_and_build_index(void) {
             vf->off_in_block = frecs[i].off_in_block;
             vf->rel_path = rpath;
         }
-        write_log("[PAK] Mounted %S: %llu files, %llu blocks\n", mp->pak_path, hdr.num_files, hdr.num_blocks);
+        write_log("[PAK] Mounted %S: %llu files, %llu blocks (blk=%u, io_lanes=%u)\n",
+                  mp->pak_path, hdr.num_files, hdr.num_blocks, hdr.block_size, mp->num_io_handles);
         free(frecs);
     }
 
-    // Build hash table + directory set + sorted index
+    // Build hash table (last-mounted pak wins on path collision) + directory set + deduplicated sorted index
     if (g_vfs.count > 0) {
         size_t ht_cap = 1024;
         while (ht_cap < g_vfs.count * 2) ht_cap *= 2;
@@ -432,12 +534,19 @@ static void mount_all_paks_and_build_index(void) {
         g_vfs.ht_mask = ht_cap - 1;
 
         strset_init(&g_dirs, 262144);
-        g_sorted_file_idx = (uint32_t*)malloc(g_vfs.count * sizeof(uint32_t));
+        size_t overrides = 0;
 
         for (size_t i = 0; i < g_vfs.count; i++) {
-            g_sorted_file_idx[i] = (uint32_t)i;
             size_t slot = (size_t)g_vfs.files[i].hash & g_vfs.ht_mask;
-            while (g_vfs.ht[slot]) slot = (slot + 1) & g_vfs.ht_mask;
+            while (g_vfs.ht[slot]) {
+                uint32_t prev = g_vfs.ht[slot] - 1;
+                if (g_vfs.files[prev].hash == g_vfs.files[i].hash &&
+                    strcmp(g_vfs.files[prev].rel_path, g_vfs.files[i].rel_path) == 0) {
+                    overrides++;
+                    break; // overwrite with later-mounted pak
+                }
+                slot = (slot + 1) & g_vfs.ht_mask;
+            }
             g_vfs.ht[slot] = (uint32_t)(i + 1);
 
             // Register all ancestor directories
@@ -451,17 +560,40 @@ static void mount_all_paks_and_build_index(void) {
                 }
             }
         }
-        qsort(g_sorted_file_idx, g_vfs.count, sizeof(uint32_t), cmp_file_idx_by_path);
+
+        g_sorted_file_idx = (uint32_t*)malloc(g_vfs.count * sizeof(uint32_t));
+        g_sorted_file_count = 0;
+        if (g_sorted_file_idx) {
+            for (size_t s = 0; s <= g_vfs.ht_mask; s++) {
+                if (g_vfs.ht[s]) {
+                    g_sorted_file_idx[g_sorted_file_count++] = g_vfs.ht[s] - 1;
+                }
+            }
+            qsort(g_sorted_file_idx, g_sorted_file_count, sizeof(uint32_t), cmp_file_idx_by_path);
+        }
+        if (overrides > 0) {
+            write_log("[VFS] Layer overrides applied (last-pak-wins): %zu files\n", overrides);
+        }
     }
 
-    // Allocate LRU cache
+    // Allocate O(1) hash-indexed CLOCK cache sized for the largest block_size across mounted paks
+    g_cache_slots = (g_cache_mb * 1024ULL * 1024ULL) / (size_t)g_cache_block_size;
+    if (g_cache_slots < 16) g_cache_slots = 16;
     g_cache = (CacheSlot*)calloc(g_cache_slots, sizeof(CacheSlot));
     for (size_t i = 0; i < g_cache_slots; i++) {
         g_cache[i].key = UINT64_MAX;
-        g_cache[i].data = (uint8_t*)malloc(BLOCK_SIZE_STD);
+        g_cache[i].data = (uint8_t*)malloc(g_cache_block_size);
     }
-    write_log("[VFS] Total mounted files: %zu | Dirs: %zu | Cache: %zu MB\n",
-              g_vfs.count, g_dirs.count, (g_cache_slots * BLOCK_SIZE_STD) / (1024 * 1024));
+    size_t cht_cap = 64;
+    while (cht_cap < g_cache_slots * 4) cht_cap *= 2;
+    g_cache_ht = (uint32_t*)calloc(cht_cap, sizeof(uint32_t));
+    g_cache_ht_mask = cht_cap - 1;
+    g_cache_clock_hand = 0;
+
+    write_log("[VFS] Total mounted files: %zu (unique=%zu) | Dirs: %zu | Cache: %zu MB (%zu slots x %u KB, O(1) CLOCK)\n",
+              g_vfs.count, g_sorted_file_count, g_dirs.count,
+              (g_cache_slots * (size_t)g_cache_block_size) / (1024 * 1024),
+              g_cache_slots, g_cache_block_size / 1024);
 }
 
 // Fast startup scan of remaining physical files under Content/ and SeekFreeContent/
@@ -518,112 +650,192 @@ static void init_physical_snapshot(void) {
     write_log("[VFS] Physical remaining files snapshot: %zu\n", g_phys_files.count);
 }
 
-// Fetch a decompressed block into caller buffer or copy a slice directly from cache
+static inline uint64_t cache_hash64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static inline int32_t cache_ht_find_slot(uint64_t key) {
+    if (!g_cache_ht) return -1;
+    size_t mask = g_cache_ht_mask;
+    size_t i = (size_t)cache_hash64(key) & mask;
+    while (g_cache_ht[i]) {
+        uint32_t s = g_cache_ht[i] - 1;
+        if (g_cache[s].key == key) return (int32_t)s;
+        i = (i + 1) & mask;
+    }
+    return -1;
+}
+
+static void cache_ht_insert(uint64_t key, uint32_t slot_idx) {
+    size_t mask = g_cache_ht_mask;
+    size_t i = (size_t)cache_hash64(key) & mask;
+    while (g_cache_ht[i]) i = (i + 1) & mask;
+    g_cache_ht[i] = slot_idx + 1;
+}
+
+static void cache_ht_remove(uint64_t key) {
+    size_t mask = g_cache_ht_mask;
+    size_t i = (size_t)cache_hash64(key) & mask;
+    while (g_cache_ht[i]) {
+        uint32_t s = g_cache_ht[i] - 1;
+        if (g_cache[s].key == key) break;
+        i = (i + 1) & mask;
+    }
+    if (!g_cache_ht[i]) return;
+    size_t j = i;
+    for (;;) {
+        j = (j + 1) & mask;
+        if (!g_cache_ht[j]) break;
+        uint32_t sj = g_cache_ht[j] - 1;
+        size_t k = (size_t)cache_hash64(g_cache[sj].key) & mask;
+        size_t dist_i = (i - k) & mask;
+        size_t dist_j = (j - k) & mask;
+        if (dist_i < dist_j) {
+            g_cache_ht[i] = g_cache_ht[j];
+            i = j;
+        }
+    }
+    g_cache_ht[i] = 0;
+}
+
+static ThreadDecompState* get_thread_decomp_state(size_t need_comp, size_t need_raw) {
+    if (g_tls_decomp == TLS_OUT_OF_INDEXES) return NULL;
+    ThreadDecompState* st = (ThreadDecompState*)TlsGetValue(g_tls_decomp);
+    if (!st) {
+        st = (ThreadDecompState*)calloc(1, sizeof(ThreadDecompState));
+        if (!st) return NULL;
+        st->dctx = ZSTD_createDCtx();
+        if (!st->dctx) { free(st); return NULL; }
+        TlsSetValue(g_tls_decomp, st);
+    }
+    size_t target_raw = need_raw > (size_t)g_cache_block_size ? need_raw : (size_t)g_cache_block_size;
+    if (st->raw_cap < target_raw) {
+        uint8_t* nr = (uint8_t*)malloc(target_raw);
+        if (!nr) return NULL;
+        free(st->raw_buf);
+        st->raw_buf = nr;
+        st->raw_cap = target_raw;
+    }
+    if (need_comp > st->comp_cap) {
+        size_t target_comp = need_comp < 65536 ? 65536 : need_comp;
+        uint8_t* nc = (uint8_t*)malloc(target_comp);
+        if (!nc) return NULL;
+        free(st->comp_buf);
+        st->comp_buf = nc;
+        st->comp_cap = target_comp;
+    }
+    return st;
+}
+
+static void free_thread_decomp_state(void) {
+    if (g_tls_decomp == TLS_OUT_OF_INDEXES) return;
+    ThreadDecompState* st = (ThreadDecompState*)TlsGetValue(g_tls_decomp);
+    if (st) {
+        if (st->dctx) ZSTD_freeDCtx(st->dctx);
+        free(st->comp_buf);
+        free(st->raw_buf);
+        free(st);
+        TlsSetValue(g_tls_decomp, NULL);
+    }
+}
+
+// Fetch a decompressed block slice via O(1) hash CLOCK cache + TLS ZSTD_DCtx + pointer-swap
 static bool read_block_slice(uint32_t pak_id, uint32_t block_idx, uint32_t in_off, void* dst, uint32_t to_copy) {
     MountedPak* mp = &g_paks[pak_id];
-    if (mp->hFile == INVALID_HANDLE_VALUE || block_idx >= mp->num_blocks) return false;
+    if (mp->num_io_handles == 0 || block_idx >= mp->num_blocks) return false;
     uint64_t key = ((uint64_t)pak_id << 32) | (uint64_t)block_idx;
 
-    // 1. Fast shared lookup in cache
+    // 1. O(1) shared lookup in hash-indexed cache
     AcquireSRWLockShared(&g_cache_lock);
-    for (size_t i = 0; i < g_cache_slots; i++) {
-        if (g_cache[i].key == key) {
-            if (in_off + to_copy > g_cache[i].raw_size) {
-                ReleaseSRWLockShared(&g_cache_lock);
-                return false;
-            }
-            memcpy(dst, g_cache[i].data + in_off, to_copy);
-            g_cache[i].lru_tick = (uint64_t)InterlockedIncrement64(&g_lru_clock);
+    int32_t hit = cache_ht_find_slot(key);
+    if (hit >= 0) {
+        CacheSlot* cs = &g_cache[hit];
+        if (in_off + to_copy > cs->raw_size) {
             ReleaseSRWLockShared(&g_cache_lock);
-            InterlockedIncrement64(&g_stat_cache_hit);
-            return true;
+            return false;
         }
+        memcpy(dst, cs->data + in_off, to_copy);
+        if (!cs->ref_bit) InterlockedExchange(&cs->ref_bit, 1);
+        ReleaseSRWLockShared(&g_cache_lock);
+        InterlockedIncrement64(&g_stat_cache_hit);
+        return true;
     }
     ReleaseSRWLockShared(&g_cache_lock);
     InterlockedIncrement64(&g_stat_cache_miss);
 
-    // 2. Cache miss: read compressed block from disk and decompress OUTSIDE cache lock!
+    // 2. Cache miss: read compressed block on a per-thread I/O lane and decompress with TLS ZSTD_DCtx!
     ArkPakBlock blk = mp->blocks[block_idx];
-    uint8_t* raw_buf = (uint8_t*)malloc(blk.raw_size);
-    if (!raw_buf) return false;
+    if (in_off + to_copy > blk.raw_size) return false;
+
+    ThreadDecompState* st = get_thread_decomp_state(blk.flags == 1 ? blk.comp_size : 0, blk.raw_size);
+    if (!st) return false;
+
+    uint32_t lane = (GetCurrentThreadId() >> 2) % mp->num_io_handles;
+    HANDLE hf = mp->io_handles[lane];
 
     if (blk.flags == 1) {
-        uint8_t* comp_buf = (uint8_t*)malloc(blk.comp_size);
-        if (!comp_buf) { free(raw_buf); return false; }
+        AcquireSRWLockExclusive(&mp->io_locks[lane]);
+        bool ok = read_exact_at(hf, blk.comp_offset, st->comp_buf, blk.comp_size);
+        ReleaseSRWLockExclusive(&mp->io_locks[lane]);
+        if (!ok) return false;
 
-        EnterCriticalSection(&mp->io_cs);
-        LARGE_INTEGER li;
-        li.QuadPart = (LONGLONG)blk.comp_offset;
-        SetFilePointerEx(mp->hFile, li, NULL, FILE_BEGIN);
-        DWORD nr = 0;
-        BOOL ok = ReadFile(mp->hFile, comp_buf, blk.comp_size, &nr, NULL);
-        LeaveCriticalSection(&mp->io_cs);
-
-        if (!ok || nr != blk.comp_size) {
-            free(comp_buf); free(raw_buf);
-            return false;
-        }
-        size_t zres = ZSTD_decompress(raw_buf, blk.raw_size, comp_buf, blk.comp_size);
-        free(comp_buf);
-        if (ZSTD_isError(zres) || zres != blk.raw_size) {
-            free(raw_buf);
-            return false;
-        }
+        size_t zres = ZSTD_decompressDCtx(st->dctx, st->raw_buf, blk.raw_size, st->comp_buf, blk.comp_size);
+        if (ZSTD_isError(zres) || zres != blk.raw_size) return false;
         InterlockedAdd64(&g_stat_zstd_bytes_in, (LONG64)blk.comp_size);
         InterlockedAdd64(&g_stat_zstd_bytes_out, (LONG64)blk.raw_size);
     } else {
-        EnterCriticalSection(&mp->io_cs);
-        LARGE_INTEGER li;
-        li.QuadPart = (LONGLONG)blk.comp_offset;
-        SetFilePointerEx(mp->hFile, li, NULL, FILE_BEGIN);
-        DWORD nr = 0;
-        BOOL ok = ReadFile(mp->hFile, raw_buf, blk.raw_size, &nr, NULL);
-        LeaveCriticalSection(&mp->io_cs);
-        if (!ok || nr != blk.raw_size) {
-            free(raw_buf);
-            return false;
-        }
+        AcquireSRWLockExclusive(&mp->io_locks[lane]);
+        bool ok = read_exact_at(hf, blk.comp_offset, st->raw_buf, blk.raw_size);
+        ReleaseSRWLockExclusive(&mp->io_locks[lane]);
+        if (!ok) return false;
     }
 
-    if (in_off + to_copy > blk.raw_size) {
-        free(raw_buf);
-        return false;
-    }
-    memcpy(dst, raw_buf + in_off, to_copy);
+    memcpy(dst, st->raw_buf + in_off, to_copy);
 
-    // 3. Insert into cache (swap pointer with LRU victim)
-    AcquireSRWLockExclusive(&g_cache_lock);
-    size_t victim = 0;
-    uint64_t best_tick = UINT64_MAX;
-    bool already = false;
-    for (size_t i = 0; i < g_cache_slots; i++) {
-        if (g_cache[i].key == key) {
-            already = true;
-            g_cache[i].lru_tick = (uint64_t)InterlockedIncrement64(&g_lru_clock);
-            break;
+    // 3. O(1) CLOCK eviction + zero-copy pointer swap into cache
+    if (blk.raw_size <= g_cache_block_size && g_cache_ht) {
+        AcquireSRWLockExclusive(&g_cache_lock);
+        int32_t existing = cache_ht_find_slot(key);
+        if (existing >= 0) {
+            g_cache[existing].ref_bit = 1;
+        } else {
+            size_t victim = g_cache_clock_hand;
+            for (;;) {
+                if (g_cache[victim].key == UINT64_MAX) break;
+                if (g_cache[victim].ref_bit == 0) break;
+                g_cache[victim].ref_bit = 0;
+                victim = (victim + 1) % g_cache_slots;
+            }
+            g_cache_clock_hand = (victim + 1) % g_cache_slots;
+
+            if (g_cache[victim].key != UINT64_MAX) {
+                cache_ht_remove(g_cache[victim].key);
+            }
+            if (st->raw_cap == (size_t)g_cache_block_size && g_cache[victim].data) {
+                // Zero-copy pointer swap: thread gets victim's 256 KB buffer back!
+                uint8_t* tmp = g_cache[victim].data;
+                g_cache[victim].data = st->raw_buf;
+                st->raw_buf = tmp;
+            } else if (g_cache[victim].data) {
+                memcpy(g_cache[victim].data, st->raw_buf, blk.raw_size);
+            }
+            g_cache[victim].key = key;
+            g_cache[victim].raw_size = blk.raw_size;
+            g_cache[victim].ref_bit = 1;
+            cache_ht_insert(key, (uint32_t)victim);
         }
-        if (g_cache[i].key == UINT64_MAX) {
-            victim = i;
-            break;
-        }
-        if (g_cache[i].lru_tick < best_tick) {
-            best_tick = g_cache[i].lru_tick;
-            victim = i;
-        }
+        ReleaseSRWLockExclusive(&g_cache_lock);
     }
-    if (!already && blk.raw_size <= BLOCK_SIZE_STD) {
-        memcpy(g_cache[victim].data, raw_buf, blk.raw_size);
-        g_cache[victim].key = key;
-        g_cache[victim].raw_size = blk.raw_size;
-        g_cache[victim].lru_tick = (uint64_t)InterlockedIncrement64(&g_lru_clock);
-    }
-    ReleaseSRWLockExclusive(&g_cache_lock);
-    free(raw_buf);
     return true;
 }
 
 // ============================================================================
-// Virtual Handle & Finder Helpers
+// Virtual Handle (O(1) Freelist + SRWLOCK) & Finder Helpers
 // ============================================================================
 static inline bool is_vhandle(HANDLE h) {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
@@ -631,53 +843,52 @@ static inline bool is_vhandle(HANDLE h) {
     if ((v & VHANDLE_MASK) != VHANDLE_TAG) return false;
     uint32_t id = (uint32_t)(v & 0xFFFFFULL);
     if (id == 0) return false;
-    uint32_t idx = id - 1;
-    uint32_t ci = idx / VHANDLE_CHUNK;
-    return ci < VHANDLE_CHUNKS && g_vhandle_chunks[ci] != NULL;
+    uint32_t ci = (id - 1) / VHANDLE_CHUNK;
+    uint32_t nchunks = (uint32_t)InterlockedCompareExchange(&g_vhandle_num_chunks, 0, 0);
+    return ci < nchunks && g_vhandle_chunks[ci] != NULL;
 }
 
 static inline VHandle* get_vhandle(HANDLE h) {
     if (!is_vhandle(h)) return NULL;
     uint32_t idx = (uint32_t)(((uintptr_t)h & 0xFFFFFULL) - 1);
     VHandle* vh = &g_vhandle_chunks[idx / VHANDLE_CHUNK][idx % VHANDLE_CHUNK];
-    return vh->active ? vh : NULL;
+    return InterlockedCompareExchange(&vh->active, 0, 0) ? vh : NULL;
 }
 
 static HANDLE alloc_vhandle(uint32_t file_idx) {
     AcquireSRWLockExclusive(&g_vhandle_lock);
-    for (uint32_t c = 0; c < g_vhandle_num_chunks; c++) {
-        VHandle* blk = g_vhandle_chunks[c];
-        for (uint32_t j = 0; j < VHANDLE_CHUNK; j++) {
-            if (!blk[j].active) {
-                uint32_t idx = c * VHANDLE_CHUNK + j;
-                blk[j].active = true;
-                blk[j].file_idx = file_idx;
-                blk[j].pos = 0;
-                InitializeCriticalSection(&blk[j].cs);
-                if (idx + 1 > g_vhandle_peak) g_vhandle_peak = idx + 1;
+    uint32_t idx = UINT32_MAX;
+    if (g_vhandle_free_head != UINT32_MAX) {
+        idx = g_vhandle_free_head;
+        VHandle* vh = &g_vhandle_chunks[idx / VHANDLE_CHUNK][idx % VHANDLE_CHUNK];
+        g_vhandle_free_head = vh->next_free;
+    } else if (g_vhandle_next_fresh < VHANDLE_CHUNKS * VHANDLE_CHUNK) {
+        uint32_t ci = g_vhandle_next_fresh / VHANDLE_CHUNK;
+        if (ci >= (uint32_t)g_vhandle_num_chunks) {
+            VHandle* blk = (VHandle*)calloc(VHANDLE_CHUNK, sizeof(VHandle));
+            if (!blk) {
                 ReleaseSRWLockExclusive(&g_vhandle_lock);
-                return (HANDLE)(uintptr_t)(VHANDLE_TAG | (idx + 1));
+                return INVALID_HANDLE_VALUE;
             }
+            g_vhandle_chunks[ci] = blk;
+            InterlockedIncrement(&g_vhandle_num_chunks);
         }
+        idx = g_vhandle_next_fresh++;
+    } else {
+        ReleaseSRWLockExclusive(&g_vhandle_lock);
+        return INVALID_HANDLE_VALUE;
     }
-    if (g_vhandle_num_chunks < VHANDLE_CHUNKS) {
-        uint32_t c = g_vhandle_num_chunks;
-        VHandle* blk = (VHandle*)calloc(VHANDLE_CHUNK, sizeof(VHandle));
-        if (blk) {
-            g_vhandle_chunks[c] = blk;
-            g_vhandle_num_chunks++;
-            uint32_t idx = c * VHANDLE_CHUNK;
-            blk[0].active = true;
-            blk[0].file_idx = file_idx;
-            blk[0].pos = 0;
-            InitializeCriticalSection(&blk[0].cs);
-            if (idx + 1 > g_vhandle_peak) g_vhandle_peak = idx + 1;
-            ReleaseSRWLockExclusive(&g_vhandle_lock);
-            return (HANDLE)(uintptr_t)(VHANDLE_TAG | (idx + 1));
-        }
-    }
+
+    VHandle* vh = &g_vhandle_chunks[idx / VHANDLE_CHUNK][idx % VHANDLE_CHUNK];
+    vh->file_idx = file_idx;
+    vh->pos = 0;
+    vh->next_free = UINT32_MAX;
+    InitializeSRWLock(&vh->lock);
+    InterlockedExchange(&vh->active, 1);
+    g_vhandle_active_cnt++;
+    if (g_vhandle_active_cnt > g_vhandle_peak) g_vhandle_peak = g_vhandle_active_cnt;
     ReleaseSRWLockExclusive(&g_vhandle_lock);
-    return INVALID_HANDLE_VALUE;
+    return (HANDLE)(uintptr_t)(VHANDLE_TAG | (idx + 1));
 }
 
 static void free_vhandle(HANDLE h) {
@@ -685,9 +896,16 @@ static void free_vhandle(HANDLE h) {
     uint32_t ci = idx / VHANDLE_CHUNK;
     uint32_t cj = idx % VHANDLE_CHUNK;
     AcquireSRWLockExclusive(&g_vhandle_lock);
-    if (ci < g_vhandle_num_chunks && g_vhandle_chunks[ci] && g_vhandle_chunks[ci][cj].active) {
-        DeleteCriticalSection(&g_vhandle_chunks[ci][cj].cs);
-        g_vhandle_chunks[ci][cj].active = false;
+    if (ci < (uint32_t)g_vhandle_num_chunks && g_vhandle_chunks[ci]) {
+        VHandle* vh = &g_vhandle_chunks[ci][cj];
+        if (InterlockedCompareExchange(&vh->active, 0, 1) == 1) {
+            // Drain any in-flight ReadFile/SetFilePointer on this handle before returning to freelist
+            AcquireSRWLockExclusive(&vh->lock);
+            ReleaseSRWLockExclusive(&vh->lock);
+            vh->next_free = g_vhandle_free_head;
+            g_vhandle_free_head = idx;
+            if (g_vhandle_active_cnt > 0) g_vhandle_active_cnt--;
+        }
     }
     ReleaseSRWLockExclusive(&g_vhandle_lock);
 }
@@ -734,54 +952,63 @@ static PFN_ExitProcess                 orig_ExitProcess = NULL;
 static HANDLE WINAPI hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                       LPSECURITY_ATTRIBUTES lpSec, DWORD dwCreationDisposition,
                                       DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    if ((dwDesiredAccess & (GENERIC_WRITE | FILE_APPEND_DATA | DELETE)) == 0 &&
+    char rel[512];
+    bool is_rel = normalize_to_ark_rel(lpFileName, rel, sizeof(rel));
+    bool is_write = (dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0;
+    if (is_rel && !is_write &&
         (dwCreationDisposition == OPEN_EXISTING || dwCreationDisposition == OPEN_ALWAYS)) {
-        char rel[512];
-        if (normalize_to_ark_rel(lpFileName, rel, sizeof(rel))) {
-            uint64_t h = fnv1a_64(rel);
-            int32_t fidx = vfs_find_file(rel, h);
-            if (fidx >= 0) {
-                InterlockedIncrement64(&g_stat_vopen);
-                SetLastError(ERROR_SUCCESS);
-                return alloc_vhandle((uint32_t)fidx);
-            }
-            if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !strset_has(&g_phys_files, rel, h)) {
-                InterlockedIncrement64(&g_stat_attr_fast_miss);
-                SetLastError(ERROR_FILE_NOT_FOUND);
-                return INVALID_HANDLE_VALUE;
-            }
+        uint64_t h = fnv1a_64(rel);
+        int32_t fidx = vfs_find_file(rel, h);
+        if (fidx >= 0) {
+            InterlockedIncrement64(&g_stat_vopen);
+            SetLastError(ERROR_SUCCESS);
+            return alloc_vhandle((uint32_t)fidx);
+        }
+        if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !phys_has_file(rel, h)) {
+            InterlockedIncrement64(&g_stat_attr_fast_miss);
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
         }
     }
-    return orig_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    HANDLE h = orig_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    if (h != INVALID_HANDLE_VALUE && is_rel && is_write && is_intercepted_vfs_tree(rel)) {
+        phys_add_file(rel);
+    }
+    return h;
 }
 
 static HANDLE WINAPI hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                       LPSECURITY_ATTRIBUTES lpSec, DWORD dwCreationDisposition,
                                       DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    char rel[512];
+    bool is_rel = false;
+    bool is_write = (dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0;
     if (lpFileName && (uintptr_t)lpFileName >= 0x10000) {
         wchar_t wbuf[512];
         if (MultiByteToWideChar(CP_ACP, 0, lpFileName, -1, wbuf, 512) > 0) {
-            if ((dwDesiredAccess & (GENERIC_WRITE | FILE_APPEND_DATA | DELETE)) == 0 &&
+            is_rel = normalize_to_ark_rel(wbuf, rel, sizeof(rel));
+            if (is_rel && !is_write &&
                 (dwCreationDisposition == OPEN_EXISTING || dwCreationDisposition == OPEN_ALWAYS)) {
-                char rel[512];
-                if (normalize_to_ark_rel(wbuf, rel, sizeof(rel))) {
-                    uint64_t h = fnv1a_64(rel);
-                    int32_t fidx = vfs_find_file(rel, h);
-                    if (fidx >= 0) {
-                        InterlockedIncrement64(&g_stat_vopen);
-                        SetLastError(ERROR_SUCCESS);
-                        return alloc_vhandle((uint32_t)fidx);
-                    }
-                    if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !strset_has(&g_phys_files, rel, h)) {
-                        InterlockedIncrement64(&g_stat_attr_fast_miss);
-                        SetLastError(ERROR_FILE_NOT_FOUND);
-                        return INVALID_HANDLE_VALUE;
-                    }
+                uint64_t h = fnv1a_64(rel);
+                int32_t fidx = vfs_find_file(rel, h);
+                if (fidx >= 0) {
+                    InterlockedIncrement64(&g_stat_vopen);
+                    SetLastError(ERROR_SUCCESS);
+                    return alloc_vhandle((uint32_t)fidx);
+                }
+                if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !phys_has_file(rel, h)) {
+                    InterlockedIncrement64(&g_stat_attr_fast_miss);
+                    SetLastError(ERROR_FILE_NOT_FOUND);
+                    return INVALID_HANDLE_VALUE;
                 }
             }
         }
     }
-    return orig_CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    HANDLE h = orig_CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    if (h != INVALID_HANDLE_VALUE && is_rel && is_write && is_intercepted_vfs_tree(rel)) {
+        phys_add_file(rel);
+    }
+    return h;
 }
 
 static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead,
@@ -789,10 +1016,18 @@ static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
     VHandle* vh = get_vhandle(hFile);
     if (!vh) return orig_ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
 
+    if (lpOverlapped) AcquireSRWLockShared(&vh->lock);
+    else              AcquireSRWLockExclusive(&vh->lock);
+
+    if (!InterlockedCompareExchange(&vh->active, 0, 0)) {
+        if (lpOverlapped) ReleaseSRWLockShared(&vh->lock);
+        else              ReleaseSRWLockExclusive(&vh->lock);
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
     VfsFile* vf = &g_vfs.files[vh->file_idx];
     MountedPak* mp = &g_paks[vf->pak_id];
-
-    EnterCriticalSection(&vh->cs);
     uint64_t offset = lpOverlapped
         ? (((uint64_t)lpOverlapped->OffsetHigh << 32) | (uint64_t)lpOverlapped->Offset)
         : vh->pos;
@@ -811,7 +1046,8 @@ static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
             uint32_t chunk   = (want - total_read) < blk_rem ? (want - total_read) : blk_rem;
 
             if (!read_block_slice(vf->pak_id, blk_idx, in_blk, dst + total_read, chunk)) {
-                LeaveCriticalSection(&vh->cs);
+                if (lpOverlapped) ReleaseSRWLockShared(&vh->lock);
+                else              ReleaseSRWLockExclusive(&vh->lock);
                 SetLastError(ERROR_READ_FAULT);
                 return FALSE;
             }
@@ -819,7 +1055,8 @@ static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
         }
         if (!lpOverlapped) vh->pos += total_read;
     }
-    LeaveCriticalSection(&vh->cs);
+    if (lpOverlapped) ReleaseSRWLockShared(&vh->lock);
+    else              ReleaseSRWLockExclusive(&vh->lock);
 
     if (lpNumberOfBytesRead) *lpNumberOfBytesRead = total_read;
     if (lpOverlapped) {
@@ -844,8 +1081,13 @@ static DWORD WINAPI hook_SetFilePointer(HANDLE hFile, LONG lDistanceToMove, PLON
     VHandle* vh = get_vhandle(hFile);
     if (!vh) return orig_SetFilePointer(hFile, lDistanceToMove, lpDistanceToMoveHigh, dwMoveMethod);
 
+    AcquireSRWLockExclusive(&vh->lock);
+    if (!InterlockedCompareExchange(&vh->active, 0, 0)) {
+        ReleaseSRWLockExclusive(&vh->lock);
+        SetLastError(ERROR_INVALID_HANDLE);
+        return INVALID_SET_FILE_POINTER;
+    }
     VfsFile* vf = &g_vfs.files[vh->file_idx];
-    EnterCriticalSection(&vh->cs);
     int64_t dist = lpDistanceToMoveHigh
         ? (((int64_t)*lpDistanceToMoveHigh << 32) | (uint32_t)lDistanceToMove)
         : (int64_t)lDistanceToMove;
@@ -857,7 +1099,7 @@ static DWORD WINAPI hook_SetFilePointer(HANDLE hFile, LONG lDistanceToMove, PLON
     vh->pos = (uint64_t)np;
     if (lpDistanceToMoveHigh) *lpDistanceToMoveHigh = (LONG)(vh->pos >> 32);
     DWORD low = (DWORD)(vh->pos & 0xFFFFFFFFULL);
-    LeaveCriticalSection(&vh->cs);
+    ReleaseSRWLockExclusive(&vh->lock);
     SetLastError(ERROR_SUCCESS);
     return low;
 }
@@ -866,8 +1108,13 @@ static BOOL WINAPI hook_SetFilePointerEx(HANDLE hFile, LARGE_INTEGER liDistanceT
     VHandle* vh = get_vhandle(hFile);
     if (!vh) return orig_SetFilePointerEx ? orig_SetFilePointerEx(hFile, liDistanceToMove, lpNewFilePointer, dwMoveMethod) : FALSE;
 
+    AcquireSRWLockExclusive(&vh->lock);
+    if (!InterlockedCompareExchange(&vh->active, 0, 0)) {
+        ReleaseSRWLockExclusive(&vh->lock);
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     VfsFile* vf = &g_vfs.files[vh->file_idx];
-    EnterCriticalSection(&vh->cs);
     int64_t base = (dwMoveMethod == FILE_BEGIN) ? 0
                  : (dwMoveMethod == FILE_CURRENT) ? (int64_t)vh->pos
                  : (int64_t)vf->raw_size;
@@ -875,7 +1122,7 @@ static BOOL WINAPI hook_SetFilePointerEx(HANDLE hFile, LARGE_INTEGER liDistanceT
     if (np < 0) np = 0;
     vh->pos = (uint64_t)np;
     if (lpNewFilePointer) lpNewFilePointer->QuadPart = (LONGLONG)vh->pos;
-    LeaveCriticalSection(&vh->cs);
+    ReleaseSRWLockExclusive(&vh->lock);
     SetLastError(ERROR_SUCCESS);
     return TRUE;
 }
@@ -927,7 +1174,7 @@ static DWORD WINAPI hook_GetFileAttributesW(LPCWSTR lpFileName) {
             InterlockedIncrement64(&g_stat_attr_vfs_hit);
             return FILE_ATTRIBUTE_DIRECTORY;
         }
-        if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !strset_has(&g_phys_files, rel, h)) {
+        if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !phys_has_file(rel, h)) {
             InterlockedIncrement64(&g_stat_attr_fast_miss);
             SetLastError(ERROR_FILE_NOT_FOUND);
             return INVALID_FILE_ATTRIBUTES;
@@ -960,7 +1207,7 @@ static BOOL WINAPI hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO
             d->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
             return TRUE;
         }
-        if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !strset_has(&g_phys_files, rel, h)) {
+        if (g_vfs_strict && is_intercepted_vfs_tree(rel) && !phys_has_file(rel, h)) {
             InterlockedIncrement64(&g_stat_attr_fast_miss);
             SetLastError(ERROR_FILE_NOT_FOUND);
             return FALSE;
@@ -989,7 +1236,7 @@ static bool simple_wildcard_match(const wchar_t* pat, const wchar_t* name) {
 }
 
 static size_t lower_bound_sorted(const char* prefix) {
-    size_t lo = 0, hi = g_vfs.count;
+    size_t lo = 0, hi = g_sorted_file_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         if (strcmp(g_vfs.files[g_sorted_file_idx[mid]].rel_path, prefix) < 0) lo = mid + 1;
@@ -1006,6 +1253,47 @@ static void fill_find_data(WIN32_FIND_DATAW* fd, const wchar_t* name, bool is_di
     fd->ftLastWriteTime.dwLowDateTime = 0x10000000;
     fd->ftLastWriteTime.dwHighDateTime = 0x01DB0000;
     wcsncpy_s(fd->cFileName, MAX_PATH, name, _TRUNCATE);
+}
+
+static void vfind_record_real_name(VFindHandle* vf, const wchar_t* wname) {
+    if (!wname || !wname[0]) return;
+    char rn[260];
+    if (WideCharToMultiByte(CP_UTF8, 0, wname, -1, rn, sizeof(rn), NULL, NULL) <= 0) return;
+    for (int i = 0; rn[i]; i++) {
+        if (rn[i] >= 'A' && rn[i] <= 'Z') rn[i] += 32;
+    }
+    if (vf->real_seen_cnt == vf->real_seen_cap) {
+        size_t ncap = vf->real_seen_cap ? vf->real_seen_cap * 2 : 16;
+        char** nr = (char**)realloc(vf->real_seen, ncap * sizeof(char*));
+        if (!nr) return;
+        vf->real_seen = nr;
+        vf->real_seen_cap = ncap;
+    }
+    char* dup = _strdup(rn);
+    if (dup) vf->real_seen[vf->real_seen_cnt++] = dup;
+}
+
+static bool vfind_was_seen_real(const VFindHandle* vf, const char* name_u8) {
+    for (size_t i = 0; i < vf->real_seen_cnt; i++) {
+        if (strcmp(vf->real_seen[i], name_u8) == 0) return true;
+    }
+    return false;
+}
+
+static void vfind_free_arrays(VFindHandle* vf) {
+    for (size_t i = 0; i < vf->real_seen_cnt; i++) free(vf->real_seen[i]);
+    free(vf->real_seen);
+    for (size_t i = 0; i < vf->v_count; i++) {
+        free(vf->v_names[i]);
+        free(vf->v_names_u8[i]);
+    }
+    free(vf->v_names);
+    free(vf->v_names_u8);
+    free(vf->v_is_dir);
+    free(vf->v_sizes);
+    vf->real_seen = NULL; vf->real_seen_cnt = 0; vf->real_seen_cap = 0;
+    vf->v_names = NULL; vf->v_names_u8 = NULL; vf->v_is_dir = NULL; vf->v_sizes = NULL;
+    vf->v_count = 0; vf->v_cursor = 0;
 }
 
 static HANDLE virtual_find_first(LPCWSTR lpFileName, bool is_ex, FINDEX_INFO_LEVELS lvl, LPVOID lpFindData,
@@ -1039,7 +1327,7 @@ static HANDLE virtual_find_first(LPCWSTR lpFileName, bool is_ex, FINDEX_INFO_LEV
     size_t plen = strlen(prefix);
     size_t start = lower_bound_sorted(prefix);
 
-    if (start >= g_vfs.count || strncmp(g_vfs.files[g_sorted_file_idx[start]].rel_path, prefix, plen) != 0) {
+    if (start >= g_sorted_file_count || strncmp(g_vfs.files[g_sorted_file_idx[start]].rel_path, prefix, plen) != 0) {
         if (g_debug_log && (wcsstr(lpFileName, L"Map") || wcsstr(lpFileName, L"map") || wcsstr(lpFileName, L"Island"))) {
             write_log("[DBG_FIND_EMPTY] %S (prefix=%s)\n", lpFileName, prefix);
         }
@@ -1060,27 +1348,27 @@ static HANDLE virtual_find_first(LPCWSTR lpFileName, bool is_ex, FINDEX_INFO_LEV
     vf->active = true;
     vf->real_find = real_h;
     vf->real_done = (real_h == INVALID_HANDLE_VALUE);
-    if (!vf->real_done) memcpy(&vf->real_data, lpFindData, sizeof(WIN32_FIND_DATAW));
 
     size_t cap = 64;
-    vf->v_names = (wchar_t**)malloc(cap * sizeof(wchar_t*));
-    vf->v_is_dir = (bool*)malloc(cap * sizeof(bool));
-    vf->v_sizes  = (uint64_t*)malloc(cap * sizeof(uint64_t));
+    vf->v_names    = (wchar_t**)malloc(cap * sizeof(wchar_t*));
+    vf->v_names_u8 = (char**)malloc(cap * sizeof(char*));
+    vf->v_is_dir   = (bool*)malloc(cap * sizeof(bool));
+    vf->v_sizes    = (uint64_t*)malloc(cap * sizeof(uint64_t));
+    if (!vf->v_names || !vf->v_names_u8 || !vf->v_is_dir || !vf->v_sizes) {
+        vfind_free_arrays(vf);
+        AcquireSRWLockExclusive(&g_vfind_lock);
+        vf->active = false;
+        ReleaseSRWLockExclusive(&g_vfind_lock);
+        return real_h;
+    }
 
-    // Collect real disk entries first so we can skip virtual duplicates cleanly!
-    char real_seen[256][260];
-    int real_seen_cnt = 0;
     if (real_h != INVALID_HANDLE_VALUE) {
         WIN32_FIND_DATAW* rd = (WIN32_FIND_DATAW*)lpFindData;
-        char rn[260];
-        if (WideCharToMultiByte(CP_UTF8, 0, rd->cFileName, -1, rn, 260, NULL, NULL) > 0) {
-            for (int i = 0; rn[i]; i++) if (rn[i] >= 'A' && rn[i] <= 'Z') rn[i] += 32;
-            if (real_seen_cnt < 256) strncpy_s(real_seen[real_seen_cnt++], 260, rn, _TRUNCATE);
-        }
+        vfind_record_real_name(vf, rd->cFileName);
     }
 
     char last_child[260] = {0};
-    for (size_t i = start; i < g_vfs.count; i++) {
+    for (size_t i = start; i < g_sorted_file_count; i++) {
         const char* rp = g_vfs.files[g_sorted_file_idx[i]].rel_path;
         if (strncmp(rp, prefix, plen) != 0) break;
         const char* rest = rp + plen;
@@ -1095,13 +1383,8 @@ static HANDLE virtual_find_first(LPCWSTR lpFileName, bool is_ex, FINDEX_INFO_LEV
         } else {
             strncpy_s(child, sizeof(child), rest, _TRUNCATE);
         }
-        if (strcmp(child, last_child) == 0) continue; // sorted -> duplicates adjacent!
+        if (strcmp(child, last_child) == 0) continue; // sorted -> duplicates adjacent
         strncpy_s(last_child, sizeof(last_child), child, _TRUNCATE);
-        bool dup_real = false;
-        for (int r = 0; r < real_seen_cnt; r++) {
-            if (strcmp(real_seen[r], child) == 0) { dup_real = true; break; }
-        }
-        if (dup_real) continue;
 
         wchar_t child_w[260];
         MultiByteToWideChar(CP_UTF8, 0, child, -1, child_w, 260);
@@ -1109,18 +1392,20 @@ static HANDLE virtual_find_first(LPCWSTR lpFileName, bool is_ex, FINDEX_INFO_LEV
 
         if (vf->v_count == cap) {
             cap *= 2;
-            vf->v_names  = (wchar_t**)realloc(vf->v_names, cap * sizeof(wchar_t*));
-            vf->v_is_dir = (bool*)realloc(vf->v_is_dir, cap * sizeof(bool));
-            vf->v_sizes  = (uint64_t*)realloc(vf->v_sizes, cap * sizeof(uint64_t));
+            vf->v_names    = (wchar_t**)realloc(vf->v_names, cap * sizeof(wchar_t*));
+            vf->v_names_u8 = (char**)realloc(vf->v_names_u8, cap * sizeof(char*));
+            vf->v_is_dir   = (bool*)realloc(vf->v_is_dir, cap * sizeof(bool));
+            vf->v_sizes    = (uint64_t*)realloc(vf->v_sizes, cap * sizeof(uint64_t));
         }
-        vf->v_names[vf->v_count]  = _wcsdup(child_w);
-        vf->v_is_dir[vf->v_count] = is_dir;
-        vf->v_sizes[vf->v_count]  = is_dir ? 0 : g_vfs.files[g_sorted_file_idx[i]].raw_size;
+        vf->v_names[vf->v_count]    = _wcsdup(child_w);
+        vf->v_names_u8[vf->v_count] = _strdup(child);
+        vf->v_is_dir[vf->v_count]   = is_dir;
+        vf->v_sizes[vf->v_count]    = is_dir ? 0 : g_vfs.files[g_sorted_file_idx[i]].raw_size;
         vf->v_count++;
     }
 
     if (vf->v_count == 0) {
-        free(vf->v_names); free(vf->v_is_dir); free(vf->v_sizes);
+        vfind_free_arrays(vf);
         AcquireSRWLockExclusive(&g_vfind_lock);
         vf->active = false;
         ReleaseSRWLockExclusive(&g_vfind_lock);
@@ -1155,17 +1440,23 @@ static HANDLE WINAPI hook_FindFirstFileExW(LPCWSTR lpFileName, FINDEX_INFO_LEVEL
 
 static BOOL WINAPI hook_FindNextFileW(HANDLE hFindFile, LPWIN32_FIND_DATAW lpFindFileData) {
     uintptr_t v = (uintptr_t)hFindFile;
-    if ((v & 0xFFFF0000ULL) != VFIND_TAG) return orig_FindNextFileW(hFindFile, lpFindFileData);
+    if ((v & VFIND_MASK) != VFIND_TAG) return orig_FindNextFileW(hFindFile, lpFindFileData);
     uint32_t slot = (uint32_t)((v & 0xFFFFULL) - 1);
     if (slot >= MAX_FINDERS || !g_vfinds[slot].active) return FALSE;
     VFindHandle* vf = &g_vfinds[slot];
 
     if (!vf->real_done) {
-        if (orig_FindNextFileW(vf->real_find, lpFindFileData)) return TRUE;
+        if (orig_FindNextFileW(vf->real_find, lpFindFileData)) {
+            vfind_record_real_name(vf, lpFindFileData->cFileName);
+            return TRUE;
+        }
         vf->real_done = true;
     }
-    if (vf->v_cursor < vf->v_count) {
+    while (vf->v_cursor < vf->v_count) {
         size_t c = vf->v_cursor++;
+        if (vf->real_seen_cnt > 0 && vfind_was_seen_real(vf, vf->v_names_u8[c])) {
+            continue;
+        }
         fill_find_data(lpFindFileData, vf->v_names[c], vf->v_is_dir[c], vf->v_sizes[c]);
         return TRUE;
     }
@@ -1175,13 +1466,12 @@ static BOOL WINAPI hook_FindNextFileW(HANDLE hFindFile, LPWIN32_FIND_DATAW lpFin
 
 static BOOL WINAPI hook_FindClose(HANDLE hFindFile) {
     uintptr_t v = (uintptr_t)hFindFile;
-    if ((v & 0xFFFF0000ULL) != VFIND_TAG) return orig_FindClose(hFindFile);
+    if ((v & VFIND_MASK) != VFIND_TAG) return orig_FindClose(hFindFile);
     uint32_t slot = (uint32_t)((v & 0xFFFFULL) - 1);
     if (slot < MAX_FINDERS && g_vfinds[slot].active) {
         VFindHandle* vf = &g_vfinds[slot];
         if (vf->real_find != INVALID_HANDLE_VALUE) orig_FindClose(vf->real_find);
-        for (size_t i = 0; i < vf->v_count; i++) free(vf->v_names[i]);
-        free(vf->v_names); free(vf->v_is_dir); free(vf->v_sizes);
+        vfind_free_arrays(vf);
         AcquireSRWLockExclusive(&g_vfind_lock);
         vf->active = false;
         ReleaseSRWLockExclusive(&g_vfind_lock);
@@ -1189,24 +1479,24 @@ static BOOL WINAPI hook_FindClose(HANDLE hFindFile) {
     return TRUE;
 }
 
-static void log_final_stats(void) {
+static void log_stats(const char* tag) {
     LARGE_INTEGER cur;
     QueryPerformanceCounter(&cur);
     double sec = (double)(cur.QuadPart - g_qpc_start.QuadPart) / (double)g_qpc_freq.QuadPart;
-    write_log("[STATS @ %.2fs] attr_vfs_hit=%lld attr_fast_miss=%lld vopen=%lld vh_peak=%u gobj_ops=%lld gobj_peak=%lld vread_MB=%.1f cache_hit=%lld cache_miss=%lld zstd_in_MB=%.1f zstd_out_MB=%.1f\n",
-              sec, g_stat_attr_vfs_hit, g_stat_attr_fast_miss, g_stat_vopen, g_vhandle_peak,
+    write_log("[STATS %s @ %.2fs] attr_vfs_hit=%lld attr_fast_miss=%lld vopen=%lld vh_peak=%u gobj_ops=%lld gobj_peak=%lld vread_MB=%.1f cache_hit=%lld cache_miss=%lld zstd_in_MB=%.1f zstd_out_MB=%.1f\n",
+              tag, sec, g_stat_attr_vfs_hit, g_stat_attr_fast_miss, g_stat_vopen, g_vhandle_peak,
               g_stat_gobj_ops, g_stat_gobj_max,
               g_stat_vread_bytes / 1048576.0, g_stat_cache_hit, g_stat_cache_miss,
               g_stat_zstd_bytes_in / 1048576.0, g_stat_zstd_bytes_out / 1048576.0);
 }
 
 static VOID WINAPI hook_ExitProcess(UINT uExitCode) {
-    log_final_stats();
+    log_stats("EXIT");
     orig_ExitProcess(uExitCode);
 }
 
 // ============================================================================
-// UE4 Movie Skip & LoadMap Timing Hooks
+// UE4 GObjLoaded O(1) Acceleration & LoadMap Timing Hooks
 // ============================================================================
 static uint8_t* g_tramp_pool = NULL;
 static size_t g_tramp_used = 0;
@@ -1237,8 +1527,26 @@ static void* install_trampoline(void* target, void* detour, size_t stolen_len) {
     return (void*)tramp;
 }
 
-typedef bool (*PFN_PlayMovie)(void*);
-typedef void (*PFN_WaitMovie)(void*);
+static void seal_trampoline_pool(void) {
+    if (g_tramp_pool) {
+        DWORD old_prot = 0;
+        VirtualProtect(g_tramp_pool, 16384, PAGE_EXECUTE_READ, &old_prot);
+        FlushInstructionCache(GetCurrentProcess(), g_tramp_pool, 16384);
+    }
+}
+
+static bool get_pe_signature(HMODULE mod, uint32_t* out_ts, uint32_t* out_soi) {
+    if (!mod) return false;
+    uint8_t* base = (uint8_t*)mod;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    *out_ts = nt->FileHeader.TimeDateStamp;
+    *out_soi = nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
 typedef uint8_t (*PFN_LoadMap)(void*, void*, void*, void*, void*);
 typedef struct {
     uintptr_t* Data;
@@ -1248,8 +1556,6 @@ typedef struct {
 typedef int32_t (*PFN_TArrayAddUnique)(UE4TArray*, const uintptr_t*);
 typedef int32_t (*PFN_TArrayAdd)(UE4TArray*, const uintptr_t*);
 
-static PFN_PlayMovie       orig_PlayMovie = NULL;
-static PFN_WaitMovie       orig_WaitMovie = NULL;
 static PFN_LoadMap         orig_LoadMap = NULL;
 static UE4TArray*          g_gobj_loaded = NULL;
 static PFN_TArrayAdd       pfn_TArrayAdd = NULL;
@@ -1393,24 +1699,16 @@ static int32_t hook_AddUnique(UE4TArray* arr, const uintptr_t* item_ptr) {
     return new_idx;
 }
 
-static bool hook_PlayMovie(void* self) {
-    if (g_skip_movies) return false;
-    return orig_PlayMovie(self);
-}
-
-static void hook_WaitMovie(void* self) {
-    orig_WaitMovie(self);
-}
-
 static uint8_t hook_LoadMap(void* self, void* wc, void* url, void* pend, void* err) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     write_log("[UE4] UEngine::LoadMap START\n");
+    log_stats("LoadMap_START");
     uint8_t r = orig_LoadMap(self, wc, url, pend, err);
     QueryPerformanceCounter(&t1);
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart;
     write_log("[UE4] UEngine::LoadMap END (%.2f s, ok=%u)\n", ms / 1000.0, (unsigned)r);
-    log_final_stats();
+    log_stats("LoadMap_END");
     return r;
 }
 
@@ -1473,9 +1771,18 @@ static void load_config(const wchar_t* cfg_path) {
     ReadFile(hf, buf, sizeof(buf) - 1, &nr, NULL);
     CloseHandle(hf);
 
-    uint8_t* exe_base = (uint8_t*)GetModuleHandleW(NULL);
-    void* pending_addu_tgt = NULL;
+    HMODULE exe_mod = GetModuleHandleW(NULL);
+    uint8_t* exe_base = (uint8_t*)exe_mod;
+    bool has_cur_sig = get_pe_signature(exe_mod, &g_cur_exe_ts, &g_cur_exe_soi);
+    bool has_cfg_sig = false;
+
+    void*  pending_loadmap_tgt = NULL;
+    size_t pending_loadmap_stolen = 0;
+    UE4TArray* pending_gobj_loaded = NULL;
+    PFN_TArrayAdd pending_tarray_add = NULL;
+    void*  pending_addu_tgt = NULL;
     size_t pending_addu_stolen = 0;
+
     char* ctx = NULL;
     char* line = strtok_s(buf, "\r\n", &ctx);
     while (line) {
@@ -1497,13 +1804,19 @@ static void load_config(const wchar_t* cfg_path) {
             g_num_paks++;
         } else if (strncmp(line, "VFS_STRICT=", 11) == 0) {
             g_vfs_strict = (atoi(line + 11) != 0);
-        } else if (strncmp(line, "SKIP_MOVIES=", 12) == 0) {
-            g_skip_movies = (atoi(line + 12) != 0);
         } else if (strncmp(line, "DEBUG_LOG=", 10) == 0) {
             g_debug_log = (atoi(line + 10) != 0);
         } else if (strncmp(line, "CACHE_MB=", 9) == 0) {
             int mb = atoi(line + 9);
-            if (mb >= 16 && mb <= 1024) g_cache_slots = (size_t)mb * 4; // 4 blocks per MB
+            if (mb >= 16 && mb <= 2048) g_cache_mb = (size_t)mb;
+        } else if (strncmp(line, "EXE_SIG=", 8) == 0) {
+            char* sep = strchr(line + 8, '|');
+            if (sep) {
+                *sep = 0;
+                g_cfg_exe_ts  = (uint32_t)_strtoui64(line + 8, NULL, 16);
+                g_cfg_exe_soi = (uint32_t)_strtoui64(sep + 1, NULL, 16);
+                has_cfg_sig = true;
+            }
         } else if (strncmp(line, "HOOK=", 5) == 0) {
             char* p1 = strchr(line + 5, '|');
             char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
@@ -1513,25 +1826,36 @@ static void load_config(const wchar_t* cfg_path) {
                 uint64_t rva = _strtoui64(p1 + 1, NULL, 16);
                 size_t stolen = (size_t)atoi(p2 + 1);
                 void* target = (void*)(exe_base + rva);
-                if (strcmp(name, "PlayMovie") == 0) orig_PlayMovie = (PFN_PlayMovie)install_trampoline(target, hook_PlayMovie, stolen);
-                else if (strcmp(name, "WaitMovie") == 0) orig_WaitMovie = (PFN_WaitMovie)install_trampoline(target, hook_WaitMovie, stolen);
-                else if (strcmp(name, "LoadMap") == 0)   orig_LoadMap   = (PFN_LoadMap)install_trampoline(target, hook_LoadMap, stolen);
-                else if (strcmp(name, "GObjLoaded") == 0) g_gobj_loaded = (UE4TArray*)target;
-                else if (strcmp(name, "TArrayAdd") == 0)  pfn_TArrayAdd = (PFN_TArrayAdd)target;
+                if (strcmp(name, "LoadMap") == 0)         { pending_loadmap_tgt = target; pending_loadmap_stolen = stolen; }
+                else if (strcmp(name, "GObjLoaded") == 0) { pending_gobj_loaded = (UE4TArray*)target; }
+                else if (strcmp(name, "TArrayAdd") == 0)  { pending_tarray_add = (PFN_TArrayAdd)target; }
                 else if (strcmp(name, "AddUnique") == 0)  { pending_addu_tgt = target; pending_addu_stolen = stolen; }
             }
         }
         line = strtok_s(NULL, "\r\n", &ctx);
     }
-    if (pending_addu_tgt && g_gobj_loaded && pfn_TArrayAdd) {
+
+    if (has_cfg_sig && has_cur_sig &&
+        (g_cfg_exe_ts != g_cur_exe_ts || g_cfg_exe_soi != g_cur_exe_soi)) {
+        g_hook_sig_mismatch = true;
+        return;
+    }
+
+    if (pending_loadmap_tgt) {
+        orig_LoadMap = (PFN_LoadMap)install_trampoline(pending_loadmap_tgt, hook_LoadMap, pending_loadmap_stolen);
+    }
+    if (pending_addu_tgt && pending_gobj_loaded && pending_tarray_add) {
+        g_gobj_loaded = pending_gobj_loaded;
+        pfn_TArrayAdd = pending_tarray_add;
         orig_AddUnique = (PFN_TArrayAddUnique)install_trampoline(pending_addu_tgt, hook_AddUnique, pending_addu_stolen);
     }
+    seal_trampoline_pool();
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
-    (void)lpvReserved;
+    (void)hinstDLL;
     if (fdwReason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(hinstDLL);
+        g_tls_decomp = TlsAlloc();
         InitializeCriticalSection(&g_gobj_cs);
         QueryPerformanceFrequency(&g_qpc_freq);
         QueryPerformanceCounter(&g_qpc_start);
@@ -1544,14 +1868,24 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         load_config(cfg);
         if (g_log_path[0]) DeleteFileW(g_log_path);
         write_log("=== ARK TurboSlim VFS Initialized ===\n");
-        if (orig_AddUnique) {
+        if (g_hook_sig_mismatch) {
+            write_log("[WARN] EXE_SIG mismatch (cfg=0x%08x|0x%08x vs exe=0x%08x|0x%08x): UE4 hooks disabled, VFS remains active!\n",
+                      g_cfg_exe_ts, g_cfg_exe_soi, g_cur_exe_ts, g_cur_exe_soi);
+        } else if (orig_AddUnique) {
             write_log("[HOOK] GObjLoaded O(1) hash acceleration enabled (AddUnique=%p)\n", orig_AddUnique);
         }
         mount_all_paks_and_build_index();
         if (g_vfs_strict && g_ark_root_w[0]) init_physical_snapshot();
         patch_iat(GetModuleHandleW(NULL));
-    } else if (fdwReason == DLL_PROCESS_DETACH) {
-        log_final_stats();
+    } else if (fdwReason == DLL_THREAD_DETACH) {
+        free_thread_decomp_state();
+    } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == NULL) {
+        free_thread_decomp_state();
+        if (g_tls_decomp != TLS_OUT_OF_INDEXES) {
+            TlsFree(g_tls_decomp);
+            g_tls_decomp = TLS_OUT_OF_INDEXES;
+        }
+        log_stats("DETACH");
     }
     return TRUE;
 }

@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import time
 import struct
@@ -7,7 +8,11 @@ from pathlib import Path
 from collections import deque, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-ARK_ROOT = Path(os.environ.get("ARK_ROOT", r"D:\SteamLibrary\steamapps\common\ARK"))
+TURBO_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TURBO_DIR))
+from paths import detect_ark_root
+
+ARK_ROOT = detect_ark_root()
 ARK_SG = ARK_ROOT / "ShooterGame"
 CONTENT_DIR = ARK_SG / "Content"
 SEEKFREE_DIR = ARK_SG / "SeekFreeContent"
@@ -122,12 +127,22 @@ def compute_theisland_closure():
             visited_pkgs.add(pkg)
             frontier.append(pkg)
 
-    trace_path = Path(__file__).resolve().parent.parent / "profiler" / "runs" / "20261206_172617" / "ark_trace.jsonl"
-    if trace_path.exists():
+    runs_dir = Path(__file__).resolve().parent.parent / "profiler" / "runs"
+    trace_path = None
+    if runs_dir.exists():
+        for run in reversed(sorted(runs_dir.iterdir())):
+            cand = run / "ark_trace.jsonl"
+            if cand.is_file():
+                trace_path = cand
+                break
+    if trace_path is not None:
         for line in trace_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             if not line.strip():
                 continue
-            ev = json.loads(line)
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
             if ev.get("ev") == "LoadPackage":
                 n = ev.get("n", "")
                 if n.startswith("/Game/"):
@@ -173,14 +188,15 @@ def compute_theisland_closure():
             pkg = None
 
         if top in dlc_dirs:
+            rel_ark = fp.relative_to(ARK_ROOT).as_posix()
             if pkg and pkg in visited_pkgs:
                 stats[top]["keep_cnt"] += 1
                 stats[top]["keep_bytes"] += sz
-                keep_paths.append(str(fp))
+                keep_paths.append(rel_ark)
             else:
                 stats[top]["drop_cnt"] += 1
                 stats[top]["drop_bytes"] += sz
-                drop_paths[top].append(str(fp))
+                drop_paths[top].append(rel_ark)
 
     print("\n=== DLC DEPENDENCY CLOSURE FOR THE ISLAND ===", flush=True)
     tot_keep = tot_drop = 0
@@ -193,6 +209,7 @@ def compute_theisland_closure():
 
     out = Path(__file__).resolve().parent / "theisland_closure.json"
     out.write_text(json.dumps({
+        "path_format": "relative",
         "reachable_count": len(visited_pkgs),
         "dlc_stats": stats,
         "keep_dlc_paths": keep_paths,

@@ -44,15 +44,19 @@ def build_arkpak_pairs(
     t0 = time.perf_counter()
     out_pak.parent.mkdir(parents=True, exist_ok=True)
 
-    # Sort files: profiler hot-order first if provided, then directory/name so related assets cluster!
-    items = []
+    # Deduplicate by normalized relative path (last entry wins), then sort:
+    # profiler hot-order first if provided, then directory/name so related assets cluster!
+    dedup: dict[str, tuple[int, Path, int]] = {}
     for fp, rel in pairs:
         if not fp.is_file():
             continue
         rel_l = rel.replace("\\", "/").lower().lstrip("/")
+        if not rel_l:
+            continue
         sz = fp.stat().st_size
         prio = priority_order.get(rel_l, 999999999) if priority_order else 999999999
-        items.append((prio, rel_l, fp, sz))
+        dedup[rel_l] = (prio, fp, sz)
+    items = [(prio, rel_l, fp, sz) for rel_l, (prio, fp, sz) in dedup.items()]
     items.sort(key=lambda x: (x[0], x[1]))
 
     if not items:
@@ -103,32 +107,49 @@ def build_arkpak_pairs(
         for _, rel, fp, sz in items:
             rel_b = rel.encode("utf-8")
             h64 = fnv1a_64(rel_b)
-            total_raw += sz
 
             if sz == 0:
                 file_records.append((rel_b, h64, 0, 0, 0))
                 continue
 
             if sz < block_size:
-                if len(cur_buf) + sz > block_size:
-                    queue_block(bytes(cur_buf))
-                    cur_buf.clear()
-                off_in_blk = len(cur_buf)
-                first_blk = cur_block_idx
-                cur_buf.extend(fp.read_bytes())
-                file_records.append((rel_b, h64, sz, first_blk, off_in_blk))
+                raw_data = fp.read_bytes()
+                actual_sz = len(raw_data)
+                if actual_sz == 0:
+                    file_records.append((rel_b, h64, 0, 0, 0))
+                    continue
+                total_raw += actual_sz
+                if actual_sz < block_size:
+                    if len(cur_buf) + actual_sz > block_size:
+                        queue_block(bytes(cur_buf))
+                        cur_buf.clear()
+                    off_in_blk = len(cur_buf)
+                    first_blk = cur_block_idx
+                    cur_buf.extend(raw_data)
+                    file_records.append((rel_b, h64, actual_sz, first_blk, off_in_blk))
+                else:
+                    if cur_buf:
+                        queue_block(bytes(cur_buf))
+                        cur_buf.clear()
+                    first_blk = cur_block_idx
+                    for pos in range(0, actual_sz, block_size):
+                        queue_block(raw_data[pos:pos + block_size])
+                    file_records.append((rel_b, h64, actual_sz, first_blk, 0))
             else:
                 if cur_buf:
                     queue_block(bytes(cur_buf))
                     cur_buf.clear()
                 first_blk = cur_block_idx
-                file_records.append((rel_b, h64, sz, first_blk, 0))
+                actual_sz = 0
                 with open(fp, "rb") as fin:
                     while True:
                         chunk = fin.read(block_size)
                         if not chunk:
                             break
+                        actual_sz += len(chunk)
                         queue_block(chunk)
+                total_raw += actual_sz
+                file_records.append((rel_b, h64, actual_sz, first_blk if actual_sz > 0 else 0, 0))
 
         if cur_buf:
             queue_block(bytes(cur_buf))

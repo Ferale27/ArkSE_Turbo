@@ -31,4 +31,5 @@ Write-Host "[3/3] Compilando DLLs nativas..." -ForegroundColor Cyan
 & (Join-Path $Root "build.ps1")
 
 Write-Host "`n[LISTO] Entorno preparado." -ForegroundColor Green
-Write-Host "Si tu ARK no esta en D:\SteamLibrary\steamapps\common\ARK, define ARK_ROOT, ARK_VAULT y ARK_PAK_DIR antes de ejecutar."
+Write-Host "ARK se autodetecta desde Steam y por defecto todo queda en un solo disco (<ARK>\_TurboPaks)."
+Write-Host "Opcionalmente puedes definir ARK_ROOT, ARK_PAK_DIR y ARK_VAULT para usar rutas personalizadas."
