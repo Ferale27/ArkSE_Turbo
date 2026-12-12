@@ -3,8 +3,24 @@ import sys
 import struct
 import time
 from pathlib import Path
-from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
+
+try:
+    from compression import zstd as _stdlib_zstd
+
+    def zstd_compress(data: bytes, level: int = 6) -> bytes:
+        return _stdlib_zstd.compress(data, level=level)
+
+    def zstd_decompress(data: bytes) -> bytes:
+        return _stdlib_zstd.decompress(data)
+except ImportError:
+    import zstandard as _zstandard
+
+    def zstd_compress(data: bytes, level: int = 6) -> bytes:
+        return _zstandard.ZstdCompressor(level=level).compress(data)
+
+    def zstd_decompress(data: bytes) -> bytes:
+        return _zstandard.ZstdDecompressor().decompress(data)
 
 ARKP_MAGIC = b"ARKP"
 ARKP_VERSION = 1
@@ -26,7 +42,7 @@ def normalize_rel_path(path: Path, ark_root: Path) -> str:
 
 def _compress_block(args):
     idx, raw_bytes, level = args
-    comp = zstd.compress(raw_bytes, level=level)
+    comp = zstd_compress(raw_bytes, level=level)
     if len(comp) < len(raw_bytes):
         return idx, comp, len(raw_bytes), 1
     return idx, raw_bytes, len(raw_bytes), 0
@@ -174,7 +190,7 @@ def build_arkpak_pairs(
         blocks_offset = fout.tell()
         fout.write(block_table_bytes)
         strings_offset = fout.tell()
-        strings_comp = zstd.compress(bytes(str_pool), level=zstd_level)
+        strings_comp = zstd_compress(bytes(str_pool), level=zstd_level)
         fout.write(strings_comp)
 
         fout.seek(0)
@@ -241,7 +257,7 @@ def verify_arkpak_sample(pak_path: Path, sample_count: int = 20) -> bool:
         f.seek(b_off)
         btab = f.read(nblocks * 24)
         f.seek(s_off)
-        spool = zstd.decompress(f.read(s_csz))
+        spool = zstd_decompress(f.read(s_csz))
         assert len(spool) == s_rsz
 
         step = max(1, nfiles // sample_count)
@@ -254,7 +270,149 @@ def verify_arkpak_sample(pak_path: Path, sample_count: int = 20) -> bool:
                 coff, csz, brsz, bflg, _ = struct.unpack("<QIIII", btab[fblk*24:(fblk+1)*24])
                 f.seek(coff)
                 cdata = f.read(csz)
-                raw = zstd.decompress(cdata) if bflg == 1 else cdata
+                raw = zstd_decompress(cdata) if bflg == 1 else cdata
                 assert len(raw) == brsz
                 assert off_blk < brsz
     return True
+
+
+def verify_arkpak_full(pak_path: Path, workers: int = 8) -> dict:
+    """Exhaustively verify EVERY file record and EVERY compressed block in an .arkpak container."""
+    t0 = time.perf_counter()
+    with open(pak_path, "rb") as f:
+        hdr = f.read(72)
+        if len(hdr) != 72:
+            raise AssertionError(f"Truncated header in {pak_path}")
+        magic, ver, blk_sz, flags, nfiles, nblocks, f_off, b_off, s_off, s_csz, s_rsz = struct.unpack("<4sIIIQQQQQQQ", hdr)
+        if magic != ARKP_MAGIC or ver != ARKP_VERSION or blk_sz == 0:
+            raise AssertionError(f"Bad header in {pak_path}")
+
+        f.seek(f_off)
+        ftab = f.read(nfiles * 32)
+        if len(ftab) != nfiles * 32:
+            raise AssertionError(f"Truncated file table in {pak_path}")
+        f.seek(b_off)
+        btab = f.read(nblocks * 24)
+        if len(btab) != nblocks * 24:
+            raise AssertionError(f"Truncated block table in {pak_path}")
+        f.seek(s_off)
+        spool = zstd_decompress(f.read(s_csz))
+        if len(spool) != s_rsz:
+            raise AssertionError(f"Corrupt string pool in {pak_path}")
+
+        blocks = [struct.unpack_from("<QIIII", btab, i * 24) for i in range(nblocks)]
+
+        # 1. Verify every file record's path hash and block bounds
+        for i in range(nfiles):
+            h64, rsz, p_off, fblk, off_blk, _ = struct.unpack_from("<QQIIII", ftab, i * 32)
+            end = spool.index(0, p_off)
+            path_b = spool[p_off:end]
+            if fnv1a_64(path_b) != h64:
+                raise AssertionError(f"Hash mismatch for {path_b!r} in {pak_path}")
+            if rsz > 0:
+                if fblk >= nblocks or off_blk >= blocks[fblk][2]:
+                    raise AssertionError(f"Invalid block range for {path_b!r} in {pak_path}")
+                last_blk = fblk + (off_blk + rsz - 1) // blk_sz
+                if last_blk >= nblocks:
+                    raise AssertionError(f"File overflows block table: {path_b!r} in {pak_path}")
+
+        # 2. Decompress and verify every single block in parallel batches
+        def _check_block(item):
+            bidx, cdata, expected_rsz, bflg = item
+            raw = zstd_decompress(cdata) if bflg == 1 else cdata
+            if len(raw) != expected_rsz:
+                raise AssertionError(f"Block {bidx} size mismatch ({len(raw)} != {expected_rsz}) in {pak_path}")
+            return expected_rsz
+
+        total_raw = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            batch = []
+            for bidx, (coff, csz, brsz, bflg, _) in enumerate(blocks):
+                f.seek(coff)
+                cdata = f.read(csz)
+                if len(cdata) != csz:
+                    raise AssertionError(f"Truncated block {bidx} in {pak_path}")
+                batch.append((bidx, cdata, brsz, bflg))
+                if len(batch) >= 64:
+                    total_raw += sum(pool.map(_check_block, batch))
+                    batch.clear()
+            if batch:
+                total_raw += sum(pool.map(_check_block, batch))
+
+    dt = time.perf_counter() - t0
+    return {
+        "pak": str(pak_path),
+        "files": nfiles,
+        "blocks": nblocks,
+        "raw_bytes": total_raw,
+        "elapsed_s": round(dt, 2),
+    }
+
+
+def unpack_arkpak(pak_path: Path, out_root: Path, overwrite: bool = True) -> dict:
+    """Extract all files from an .arkpak v1 container back to loose files under out_root."""
+    t0 = time.perf_counter()
+    out_root.mkdir(parents=True, exist_ok=True)
+    extracted_files = 0
+    extracted_bytes = 0
+
+    with open(pak_path, "rb") as f:
+        hdr = f.read(72)
+        magic, ver, blk_sz, flags, nfiles, nblocks, f_off, b_off, s_off, s_csz, s_rsz = struct.unpack("<4sIIIQQQQQQQ", hdr)
+        if magic != ARKP_MAGIC or ver != ARKP_VERSION or blk_sz == 0:
+            raise AssertionError(f"Bad header in {pak_path}")
+        f.seek(f_off)
+        ftab = f.read(nfiles * 32)
+        f.seek(b_off)
+        btab = f.read(nblocks * 24)
+        f.seek(s_off)
+        spool = zstd_decompress(f.read(s_csz))
+
+        blocks = [struct.unpack_from("<QIIII", btab, i * 24) for i in range(nblocks)]
+        cached_bidx = -1
+        cached_raw = b""
+
+        def get_block(bidx: int) -> bytes:
+            nonlocal cached_bidx, cached_raw
+            if bidx == cached_bidx:
+                return cached_raw
+            coff, csz, brsz, bflg, _ = blocks[bidx]
+            f.seek(coff)
+            cdata = f.read(csz)
+            raw = zstd_decompress(cdata) if bflg == 1 else cdata
+            if len(raw) != brsz:
+                raise AssertionError(f"Corrupt block {bidx} in {pak_path}")
+            cached_bidx = bidx
+            cached_raw = raw
+            return raw
+
+        for i in range(nfiles):
+            _, rsz, p_off, fblk, off_blk, _ = struct.unpack_from("<QQIIII", ftab, i * 32)
+            end = spool.index(0, p_off)
+            rel_path = spool[p_off:end].decode("utf-8")
+            dst = out_root / Path(rel_path)
+            if not overwrite and dst.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if rsz == 0:
+                dst.write_bytes(b"")
+            else:
+                with open(dst, "wb") as fout:
+                    written = 0
+                    while written < rsz:
+                        abs_off = off_blk + written
+                        bidx = fblk + (abs_off // blk_sz)
+                        in_blk = abs_off % blk_sz
+                        braw = get_block(bidx)
+                        chunk = braw[in_blk:in_blk + (rsz - written)]
+                        fout.write(chunk)
+                        written += len(chunk)
+            extracted_files += 1
+            extracted_bytes += rsz
+
+    return {
+        "pak": str(pak_path),
+        "files": extracted_files,
+        "bytes": extracted_bytes,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }

@@ -84,11 +84,13 @@ class ArkTurboApp(tk.Tk):
         b_launch.pack(side="left", padx=4)
         b_toggle = ttk.Button(btns, text="Activar / Desactivar Modulo", command=self.on_toggle_selected)
         b_toggle.pack(side="left", padx=4)
+        b_verify = ttk.Button(btns, text="Verificar Paks", command=self.on_verify_paks)
+        b_verify.pack(side="left", padx=4)
         b_purge = ttk.Button(btns, text="Purgar Backup Vault", command=self.on_purge_vault)
         b_purge.pack(side="left", padx=4)
         b_restore = ttk.Button(btns, text="Restaurar Vanilla", command=self.on_restore)
         b_restore.pack(side="right", padx=4)
-        self._action_buttons = [b_opt, b_launch, b_toggle, b_purge, b_restore]
+        self._action_buttons = [b_opt, b_launch, b_toggle, b_verify, b_purge, b_restore]
 
         # Modules Treeview
         mid = ttk.Frame(self, padding=(12, 0))
@@ -203,7 +205,8 @@ class ArkTurboApp(tk.Tk):
         self._run_bg(lambda: tm.cmd_optimize(pak_dir, zstd_level=lvl, keep_raw_backup=keep_bak, progress_cb=self.log))
 
     def on_launch(self):
-        self.log("[GUI] Lanzando ARK con ark_turbo.dll (-NoBattlEye -nomansky -useallavailablecores -lowmemory)...")
+        flags_str = " ".join(tm._default_launch_flags())
+        self.log(f"[GUI] Lanzando ARK con ark_turbo.dll ({flags_str})...")
 
         def run():
             try:
@@ -212,6 +215,16 @@ class ArkTurboApp(tk.Tk):
                 self.log(f"[ERROR] {ex}")
 
         threading.Thread(target=run, daemon=True).start()
+
+    def on_verify_paks(self):
+        full = messagebox.askyesno(
+            "Verificar Paquetes .arkpak",
+            "Ejecutar verificacion COMPLETA bloque por bloque?\n\n"
+            "Si = comprueba cada bloque Zstd (recomendado antes de purgar el Vault).\n"
+            "No = verificacion rapida por muestreo.",
+        )
+        self.log(f"[GUI] Iniciando verificacion {'completa' if full else 'rapida'} de .arkpak activos...")
+        self._run_bg(lambda: tm.cmd_verify(full=full, progress_cb=self.log))
 
     def on_toggle_selected(self):
         sel = self.tree.selection()
@@ -234,12 +247,22 @@ class ArkTurboApp(tk.Tk):
             self._run_bg(lambda: tm.cmd_purge_vault(keep_modules=True, progress_cb=self.log))
 
     def on_restore(self):
-        if messagebox.askyesno(
-            "Restaurar Vanilla",
-            f"Restaurar los archivos originales desde:\n{tm.VAULT_ROOT}\nhacia:\n{tm.ARK_ROOT}?",
-        ):
-            self.log("[GUI] Iniciando restauracion a Vanilla...")
-            self._run_bg(lambda: tm.cmd_restore(progress_cb=self.log))
+        raw_exists = (tm.VAULT_ROOT / "raw_backup").exists()
+        if raw_exists:
+            if messagebox.askyesno(
+                "Restaurar Vanilla",
+                f"Restaurar los archivos originales desde:\n{tm.VAULT_ROOT}\nhacia:\n{tm.ARK_ROOT}?",
+            ):
+                self.log("[GUI] Iniciando restauracion a Vanilla...")
+                self._run_bg(lambda: tm.cmd_restore(progress_cb=self.log))
+        else:
+            if messagebox.askyesno(
+                "Reconstruir desde .arkpak",
+                f"No existe raw_backup en {tm.VAULT_ROOT} (fue purgado).\n\n"
+                f"Desempaquetar los .arkpak activos de vuelta a archivos sueltos en:\n{tm.ARK_ROOT}?",
+            ):
+                self.log("[GUI] Reconstruyendo archivos sueltos desde .arkpak activos...")
+                self._run_bg(lambda: tm.cmd_restore(from_paks=True, progress_cb=self.log))
 
 
 if __name__ == "__main__":

@@ -3,24 +3,24 @@ import sys
 import json
 import time
 import shutil
-import ctypes
-import ctypes.wintypes as wt
 import argparse
 from pathlib import Path
-from collections import defaultdict
-
-import pefile
-from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 TURBO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TURBO_DIR))
-from arkpak import build_arkpak, verify_arkpak_sample
+from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak
 from ini_tuner import apply_turbo_ini, restore_ini
 from paths import (
     detect_ark_root,
     get_default_vault_root,
     get_default_pak_dir,
     is_subpath,
+)
+from win32_utils import (
+    get_pe_signature,
+    resolve_ue4_turbo_hooks,
+    launch_and_inject_dll,
+    detect_hardware_profile,
 )
 
 ARK_ROOT = detect_ark_root()
@@ -50,28 +50,8 @@ CORE_CONTENT_DIRS = {
 }
 
 
-class SYMBOL_INFO(ctypes.Structure):
-    _fields_ = [
-        ("SizeOfStruct", wt.ULONG), ("TypeIndex", wt.ULONG),
-        ("Reserved", ctypes.c_uint64 * 2), ("Index", wt.ULONG),
-        ("Size", wt.ULONG), ("ModBase", ctypes.c_uint64),
-        ("Flags", wt.ULONG), ("Value", ctypes.c_uint64),
-        ("Address", ctypes.c_uint64),
-        ("Register", wt.ULONG), ("Scope", wt.ULONG), ("Tag", wt.ULONG),
-        ("NameLen", wt.ULONG), ("MaxNameLen", wt.ULONG),
-        ("Name", ctypes.c_char * 512),
-    ]
-
-
 def get_exe_signature(exe_path: Path = EXE_PATH) -> tuple[int, int] | None:
-    """Return (TimeDateStamp, SizeOfImage) of ShooterGame.exe for safe hook validation."""
-    if not exe_path.is_file():
-        return None
-    try:
-        pe = pefile.PE(str(exe_path), fast_load=True)
-        return (int(pe.FILE_HEADER.TimeDateStamp), int(pe.OPTIONAL_HEADER.SizeOfImage))
-    except Exception:
-        return None
+    return get_pe_signature(exe_path)
 
 
 def _rel_key(fp: Path) -> str:
@@ -106,91 +86,7 @@ def resolve_ue4_hook_rvas() -> list[tuple[str, int, int]]:
             if "hook_rvas" in m:
                 return [tuple(x) for x in m["hook_rvas"]]
         return []
-
-    pe = pefile.PE(str(EXE_PATH), fast_load=True)
-    raw = EXE_PATH.read_bytes()
-    dbghelp = ctypes.WinDLL("dbghelp.dll", use_last_error=True)
-    dbghelp.SymLoadModuleExW.argtypes = [wt.HANDLE, wt.HANDLE, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_uint64, wt.DWORD, ctypes.c_void_p, wt.DWORD]
-    dbghelp.SymLoadModuleExW.restype = ctypes.c_uint64
-    dbghelp.SymFromName.argtypes = [wt.HANDLE, wt.LPCSTR, ctypes.POINTER(SYMBOL_INFO)]
-    dbghelp.SymFromName.restype = wt.BOOL
-
-    hProc = wt.HANDLE(0x8888)
-    dbghelp.SymSetOptions(0x00000002 | 0x00000004)
-    dbghelp.SymInitializeW(hProc, str(pdb_dir), False)
-    base = dbghelp.SymLoadModuleExW(hProc, None, str(EXE_PATH), None, 0x140000000, pe.OPTIONAL_HEADER.SizeOfImage, None, 0)
-    md = Cs(CS_ARCH_X86, CS_MODE_64)
-
-    targets = [
-        ("LoadMap", b"UEngine::LoadMap"),
-    ]
-    out = []
-    for key, sym in targets:
-        si = SYMBOL_INFO()
-        si.SizeOfStruct = 88
-        si.MaxNameLen = 512
-        if dbghelp.SymFromName(hProc, sym, ctypes.byref(si)):
-            rva = si.Address - base
-            off = pe.get_offset_from_rva(rva)
-            cum = 0
-            safe = True
-            for ins in md.disasm(raw[off:off + 36], 0x140000000 + rva):
-                if "rip" in ins.op_str.lower() or ins.mnemonic in ("call", "jmp") or ins.mnemonic.startswith("j"):
-                    if cum < 14:
-                        safe = False
-                        break
-                cum += ins.size
-                if cum >= 14:
-                    break
-            if safe and 14 <= cum <= 32:
-                out.append((key, int(rva), int(cum)))
-
-    # Resolve GObjLoaded + TArray::AddUniqueImpl + TArray::Add via PDB & RIP-relative calls
-    si = SYMBOL_INFO(); si.SizeOfStruct = 88; si.MaxNameLen = 512
-    if dbghelp.SymFromName(hProc, b"GObjLoaded", ctypes.byref(si)):
-        gobj_rva = int(si.Address - base)
-        out.append(("GObjLoaded", gobj_rva, 0))
-
-        def _find_gobj_call(fn_sym: bytes) -> tuple[int, int] | None:
-            s2 = SYMBOL_INFO(); s2.SizeOfStruct = 88; s2.MaxNameLen = 512
-            if not dbghelp.SymFromName(hProc, fn_sym, ctypes.byref(s2)):
-                return None
-            fn_rva = s2.Address - base
-            fn_off = pe.get_offset_from_rva(fn_rva)
-            insns = list(md.disasm(raw[fn_off:fn_off + min(max(s2.Size, 512), 4096)], fn_rva))
-            for idx_i, ins in enumerate(insns):
-                if ins.mnemonic == "lea" and "rip" in ins.op_str.lower():
-                    # Compute target RVA from disp
-                    if len(ins.bytes) >= 7 and ins.bytes[0] in (0x48, 0x4C) and ins.bytes[1] == 0x8D:
-                        import struct
-                        disp32 = struct.unpack_from("<i", ins.bytes, len(ins.bytes) - 4)[0]
-                        if ins.address + ins.size + disp32 == gobj_rva:
-                            for nxt in insns[idx_i + 1:idx_i + 4]:
-                                if nxt.mnemonic == "call" and nxt.op_str.startswith("0x"):
-                                    tgt_rva = int(nxt.op_str, 16)
-                                    tgt_off = pe.get_offset_from_rva(tgt_rva)
-                                    cum = 0
-                                    safe2 = True
-                                    for ti in md.disasm(raw[tgt_off:tgt_off + 36], 0x140000000 + tgt_rva):
-                                        if "rip" in ti.op_str.lower() or ti.mnemonic in ("call", "jmp") or ti.mnemonic.startswith("j"):
-                                            if cum < 14:
-                                                safe2 = False
-                                                break
-                                        cum += ti.size
-                                        if cum >= 14:
-                                            break
-                                    return (tgt_rva, cum if safe2 and 14 <= cum <= 32 else 0)
-            return None
-
-        tadd = _find_gobj_call(b"ULinkerLoad::Preload")
-        if tadd:
-            out.append(("TArrayAdd", tadd[0], 0))
-        addu = _find_gobj_call(b"ULinkerLoad::CreateExport")
-        if addu and addu[1] >= 14:
-            out.append(("AddUnique", addu[0], addu[1]))
-
-    dbghelp.SymCleanup(hProc)
-    return out
+    return resolve_ue4_turbo_hooks(EXE_PATH, pdb_dir)
 
 
 def load_profiler_priority() -> dict[str, int]:
@@ -544,10 +440,11 @@ def cmd_optimize(
     remove_empty_dirs(ARK_SG / "SeekFreeContent")
     remove_empty_dirs(ARK_ROOT / "Engine" / "Content")
 
-    # Step 6: Write config, manifest, and tune INIs
-    log("[6/6] Generando ark_turbo.cfg y ajustando Engine.ini/GameUserSettings.ini...")
+    # Step 6: Write config, manifest, and tune INIs using detected hardware profile
+    log("[6/6] Generando ark_turbo.cfg y ajustando Engine.ini/GameUserSettings.ini segun hardware...")
+    hw = detect_hardware_profile()
     write_turbo_cfg(active_paks, hook_rvas, cache_mb=cache_mb, exe_sig=exe_sig)
-    apply_turbo_ini(vram_gb=4, reduce_stutters=True)
+    apply_turbo_ini()
 
     manifest = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -556,6 +453,7 @@ def cmd_optimize(
         "vault_root": str(VAULT_ROOT),
         "cache_mb": cache_mb,
         "zstd_level": zstd_level,
+        "hardware": hw,
         "exe_sig": list(exe_sig) if exe_sig else None,
         "hook_rvas": hook_rvas,
         "modules": modules_manifest,
@@ -667,116 +565,113 @@ def _sync_hooks_if_exe_updated():
     MANIFEST_JSON.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def cmd_launch(extra_args: list[str], wait_exit: bool = True):
+def _default_launch_flags() -> list[str]:
+    """Build hardware-appropriate launch flags (never forcing -lowmemory/-nomansky on high-end PCs)."""
+    hw = detect_hardware_profile()
+    flags = ["-NoBattlEye", "-useallavailablecores"]
+    if hw["vram_gb"] <= 6.0:
+        flags.append("-nomansky")
+    if hw["ram_gb"] <= 16.5:
+        flags.append("-lowmemory")
+    return flags
+
+
+def cmd_launch(extra_args: list[str], wait_exit: bool = True, low_memory: bool | None = None, no_sky: bool | None = None):
     if not DLL_PATH.exists():
         raise FileNotFoundError(f"Missing {DLL_PATH}")
     if not CFG_PATH.exists():
         raise FileNotFoundError(f"Missing {CFG_PATH}. Run optimize first.")
     _sync_hooks_if_exe_updated()
 
-    class STARTUPINFOW(ctypes.Structure):
-        _fields_ = [
-            ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
-            ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
-            ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
-            ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
-            ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.POINTER(wt.BYTE)),
-            ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
-        ]
+    base_args = _default_launch_flags()
+    if low_memory is True and "-lowmemory" not in base_args:
+        base_args.append("-lowmemory")
+    elif low_memory is False and "-lowmemory" in base_args:
+        base_args.remove("-lowmemory")
+    if no_sky is True and "-nomansky" not in base_args:
+        base_args.append("-nomansky")
+    elif no_sky is False and "-nomansky" in base_args:
+        base_args.remove("-nomansky")
 
-    class PROCESS_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
-            ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
-        ]
-
-    # Always disable BattlEye and apply real verified performance flags
-    base_args = ["-NoBattlEye", "-nomansky", "-useallavailablecores", "-lowmemory"]
-    cmd_args = [a for a in base_args if a.lower() not in [x.lower() for x in extra_args]] + extra_args
+    extra_low = {x.lower() for x in extra_args}
+    cmd_args = [a for a in base_args if a.lower() not in extra_low] + extra_args
     cmd_line = f'"{EXE_PATH}" ' + " ".join(cmd_args)
     os.environ["ARK_TURBO_CFG"] = str(CFG_PATH)
     print(f"[LAUNCH] {cmd_line}")
 
-    k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
-    k32.CreateProcessW.argtypes = [
-        wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
-        wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR,
-        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
-    ]
-    k32.CreateProcessW.restype = wt.BOOL
-    k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
-    k32.VirtualAllocEx.restype = ctypes.c_void_p
-    k32.VirtualFreeEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD]
-    k32.VirtualFreeEx.restype = wt.BOOL
-    k32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-    k32.WriteProcessMemory.restype = wt.BOOL
-    k32.CreateRemoteThread.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
-    k32.CreateRemoteThread.restype = wt.HANDLE
-    k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
-    k32.GetModuleHandleW.restype = wt.HMODULE
-    k32.GetProcAddress.argtypes = [wt.HMODULE, wt.LPCSTR]
-    k32.GetProcAddress.restype = ctypes.c_void_p
-    k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
-    k32.WaitForSingleObject.restype = wt.DWORD
-    k32.GetExitCodeThread.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
-    k32.GetExitCodeThread.restype = wt.BOOL
-    k32.ResumeThread.argtypes = [wt.HANDLE]
-    k32.ResumeThread.restype = wt.DWORD
-    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
-    k32.TerminateProcess.restype = wt.BOOL
+    pid, _, _ = launch_and_inject_dll(EXE_PATH, ARK_BIN, cmd_line, DLL_PATH, wait_exit=wait_exit, resume=True)
+    print(f"[LAUNCH] ShooterGame.exe PID {pid} running with ARK TurboSlim VFS.")
+    return pid
 
-    si = STARTUPINFOW()
-    si.cb = ctypes.sizeof(STARTUPINFOW)
-    pi = PROCESS_INFORMATION()
-    cmd_buf = ctypes.create_unicode_buffer(cmd_line)
-    if not k32.CreateProcessW(str(EXE_PATH), cmd_buf, None, None, False, 0x00000004, None, str(ARK_BIN), ctypes.byref(si), ctypes.byref(pi)):
-        raise RuntimeError(f"CreateProcessW failed: {ctypes.get_last_error()}")
 
-    rmem = None
-    ht = None
-    try:
-        dll_bytes = (str(DLL_PATH) + "\0").encode("utf-16-le")
-        rmem = k32.VirtualAllocEx(pi.hProcess, None, len(dll_bytes), 0x3000, 0x04)
-        if not rmem:
-            raise RuntimeError(f"VirtualAllocEx failed: {ctypes.get_last_error()}")
-        written = ctypes.c_size_t(0)
-        if not k32.WriteProcessMemory(pi.hProcess, rmem, dll_bytes, len(dll_bytes), ctypes.byref(written)) or written.value != len(dll_bytes):
-            raise RuntimeError(f"WriteProcessMemory failed: {ctypes.get_last_error()}")
-        p_ll = k32.GetProcAddress(k32.GetModuleHandleW("kernel32.dll"), b"LoadLibraryW")
-        if not p_ll:
-            raise RuntimeError(f"GetProcAddress(LoadLibraryW) failed: {ctypes.get_last_error()}")
-        ht = k32.CreateRemoteThread(pi.hProcess, None, 0, p_ll, rmem, 0, None)
-        if not ht:
-            raise RuntimeError(f"CreateRemoteThread failed: {ctypes.get_last_error()}")
-        wait_res = k32.WaitForSingleObject(ht, 30000)
-        if wait_res != 0:
-            raise RuntimeError(f"Injected LoadLibraryW did not finish cleanly (wait_res=0x{wait_res:x})")
-        exit_code = wt.DWORD(0)
-        if k32.GetExitCodeThread(ht, ctypes.byref(exit_code)) and exit_code.value == 0:
-            print("[WARN] LoadLibraryW returned low-32=0; verifica turbo/ark_turbo.log para confirmar que ark_turbo.dll cargo.")
-        k32.CloseHandle(ht)
-        ht = None
-        k32.VirtualFreeEx(pi.hProcess, rmem, 0, 0x8000)  # MEM_RELEASE
-        rmem = None
-        if k32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
-            raise RuntimeError(f"ResumeThread failed: {ctypes.get_last_error()}")
-    except Exception:
-        if ht:
-            k32.CloseHandle(ht)
-        if rmem:
-            k32.VirtualFreeEx(pi.hProcess, rmem, 0, 0x8000)
-        k32.TerminateProcess(pi.hProcess, 1)
-        k32.CloseHandle(pi.hThread)
-        k32.CloseHandle(pi.hProcess)
-        raise
+def cmd_verify(full: bool = False, progress_cb=None) -> bool:
+    """Verify integrity of all active .arkpak containers (sample or full block-by-block)."""
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
 
-    print(f"[LAUNCH] ShooterGame.exe PID {pi.dwProcessId} running with ARK TurboSlim VFS.")
+    if not MANIFEST_JSON.exists():
+        log("No manifest found. Run optimize first.")
+        return False
+    m = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+    active = [(k, Path(v["pak"])) for k, v in sorted(m.get("modules", {}).items()) if v.get("active") and v.get("pak")]
+    if not active:
+        log("[WARN] No hay paquetes activos en el manifiesto.")
+        return False
 
-    if wait_exit:
-        k32.WaitForSingleObject(pi.hProcess, 0xFFFFFFFF)
-    k32.CloseHandle(pi.hThread)
-    k32.CloseHandle(pi.hProcess)
-    return pi.dwProcessId
+    mode_lbl = "COMPLETA (bloque por bloque)" if full else "RAPIDA (muestreo)"
+    log(f"[VERIFY] Verificacion {mode_lbl} de {len(active)} paquetes activos...")
+    ok_all = True
+    for name, pak in active:
+        if not pak.exists():
+            log(f"  [FAIL] {name}: no existe {pak}")
+            ok_all = False
+            continue
+        try:
+            if full:
+                res = verify_arkpak_full(pak)
+                log(f"  [OK] {pak.name:28s} | {res['files']:6,d} files | {res['blocks']:6,d} blocks | {res['raw_bytes']/1024**3:5.2f} GB in {res['elapsed_s']:.1f}s")
+            else:
+                assert verify_arkpak_sample(pak, 30)
+                log(f"  [OK] {pak.name:28s} | sample verified")
+        except Exception as ex:
+            log(f"  [FAIL] {pak.name}: {ex}")
+            ok_all = False
+    log("[VERIFY] TODOS LOS PAQUETES OK." if ok_all else "[VERIFY] SE DETECTARON ERRORES EN ALGUN PAQUETE.")
+    return ok_all
+
+
+def cmd_unpack(out_dir: Path | None = None, progress_cb=None) -> bool:
+    """Unpack all active .arkpak containers back to loose files (into ARK_ROOT by default)."""
+    def log(msg: str):
+        print(msg, flush=True)
+        if progress_cb:
+            progress_cb(msg)
+
+    if not MANIFEST_JSON.exists():
+        log("No manifest found. Run optimize first.")
+        return False
+    m = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+    target_root = out_dir if out_dir is not None else ARK_ROOT
+    active = [(k, Path(v["pak"])) for k, v in sorted(m.get("modules", {}).items()) if v.get("active") and v.get("pak")]
+    if not active:
+        log("[WARN] No hay paquetes activos para desempaquetar.")
+        return False
+
+    log(f"[UNPACK] Desempaquetando {len(active)} paquetes activos hacia {target_root}...")
+    tot_files = 0
+    tot_bytes = 0
+    for name, pak in active:
+        if not pak.exists():
+            log(f"  [SKIP] {name}: falta {pak}")
+            continue
+        res = unpack_arkpak(pak, target_root, overwrite=True)
+        tot_files += res["files"]
+        tot_bytes += res["bytes"]
+        log(f"  [UNPACKED] {pak.name:28s} | {res['files']:6,d} files | {res['bytes']/1024**3:5.2f} GB in {res['elapsed_s']:.1f}s")
+    log(f"[UNPACK] Completado: {tot_files:,} archivos ({tot_bytes/1024**3:.2f} GB) en {target_root}.")
+    return True
 
 
 def cmd_purge_vault(keep_modules: bool = True, progress_cb=None):
@@ -801,22 +696,25 @@ def cmd_purge_vault(keep_modules: bool = True, progress_cb=None):
                 log(f"[PURGE] Deleted {p} ({sz / 1024**3:.2f} GB freed).")
 
 
-def cmd_restore(force: bool = False, progress_cb=None):
-    """Restore raw files from VAULT_ROOT back to vanilla."""
+def cmd_restore(force: bool = False, from_paks: bool = False, progress_cb=None):
+    """Restore raw files from VAULT_ROOT (or unpack active .arkpak files if from_paks=True) back to vanilla."""
     def log(msg: str):
         print(msg, flush=True)
         if progress_cb:
             progress_cb(msg)
 
     raw_backup = VAULT_ROOT / "raw_backup"
-    if not raw_backup.exists() and not force:
+    if not raw_backup.exists() and not force and not from_paks:
         msg = (f"[WARN] No existe {raw_backup} (probablemente ejecutaste 'purge-vault' o '--no-backup'). "
-               "Restaurar ahora dejaria el juego incompleto. Usa Steam -> 'Verificar integridad de los archivos' "
-               "para volver a Vanilla, o pasa '--force' si solo quieres devolver los modulos restantes del Vault.")
+               "Usa '--from-paks' para reconstruir los archivos sueltos desde los .arkpak activos, "
+               "Steam -> 'Verificar integridad' para recuperar tambien junk/Movies, o '--force' para devolver solo los modulos del Vault.")
         log(msg)
         return False
 
     restore_ini()
+    if from_paks and not raw_backup.exists():
+        cmd_unpack(ARK_ROOT, progress_cb=progress_cb)
+
     restore_roots = [raw_backup, VAULT_ROOT / "junk"]
     mod_raw = VAULT_ROOT / "modules_raw"
     if mod_raw.exists():
@@ -838,6 +736,7 @@ def cmd_restore(force: bool = False, progress_cb=None):
 
 
 def cmd_status():
+    hw = detect_hardware_profile()
     pak_dir = DEFAULT_PAK_DIR
     m = None
     if MANIFEST_JSON.exists():
@@ -846,6 +745,7 @@ def cmd_status():
     ark_sz = get_dir_size(ARK_ROOT, exclude=pak_dir if is_subpath(pak_dir, ARK_ROOT) else None)
     pak_sz = get_dir_size(pak_dir)
     vault_sz = get_dir_size(VAULT_ROOT)
+    print(f"Hardware             : {hw['gpu_name']} ({hw['vram_gb']:.1f} GB VRAM) | {hw['ram_gb']:.1f} GB RAM | {hw['cpu_threads']} threads")
     print(f"ARK Dir ({ARK_ROOT}) : {ark_sz / 1024**3:.2f} GB")
     print(f"Pak Dir ({pak_dir}) : {pak_sz / 1024**3:.2f} GB")
     print(f"Total Activo         : {(ark_sz + pak_sz) / 1024**3:.2f} GB")
@@ -869,6 +769,10 @@ if __name__ == "__main__":
 
     p_launch = sub.add_parser("launch", help="Launch ARK with TurboSlim VFS (-NoBattlEye)")
     p_launch.add_argument("--no-wait", action="store_true")
+    p_launch.add_argument("--lowmemory", dest="low_memory", action="store_true", default=None, help="Force -lowmemory")
+    p_launch.add_argument("--no-lowmemory", dest="low_memory", action="store_false", help="Disable auto -lowmemory")
+    p_launch.add_argument("--nomansky", dest="no_sky", action="store_true", default=None, help="Force -nomansky")
+    p_launch.add_argument("--with-sky", dest="no_sky", action="store_false", help="Keep volumetric sky (disable auto -nomansky)")
     p_launch.add_argument("--extra", nargs=argparse.REMAINDER, default=[])
 
     p_en = sub.add_parser("enable", help="Enable a modular map/mod/DLC pak")
@@ -876,25 +780,38 @@ if __name__ == "__main__":
     p_dis = sub.add_parser("disable", help="Disable a modular map/mod/DLC pak")
     p_dis.add_argument("module")
 
+    p_ver = sub.add_parser("verify", help="Verify integrity of active .arkpak files")
+    p_ver.add_argument("--full", action="store_true", help="Decompress and check every single block (recommended before purge-vault)")
+
+    p_unp = sub.add_parser("unpack", help="Extract active .arkpak files back to loose files")
+    p_unp.add_argument("--out", default=None, help="Output directory (defaults to ARK_ROOT)")
+
     p_purge = sub.add_parser("purge-vault", help="Delete raw_backup and junk in Vault to free GB")
     p_purge.add_argument("--all", action="store_true", help="Also delete disabled map/mod .arkpak modules")
 
     p_rest = sub.add_parser("restore", help="Restore ARK back to vanilla loose files")
     p_rest.add_argument("--force", action="store_true", help="Force partial restore even if raw_backup was purged")
+    p_rest.add_argument("--from-paks", action="store_true", help="Rebuild loose files from active .arkpak containers if raw_backup was purged")
     sub.add_parser("status", help="Show disk footprint and module status")
 
     args = ap.parse_args()
     if args.cmd == "optimize":
         cmd_optimize(Path(args.pak_dir), zstd_level=args.zstd_level, keep_raw_backup=not args.no_backup, compress_vault=args.compress_vault, cache_mb=args.cache_mb)
     elif args.cmd == "launch":
-        cmd_launch(args.extra, wait_exit=not args.no_wait)
+        cmd_launch(args.extra, wait_exit=not args.no_wait, low_memory=args.low_memory, no_sky=args.no_sky)
     elif args.cmd == "enable":
         cmd_toggle_module(args.module, True)
     elif args.cmd == "disable":
         cmd_toggle_module(args.module, False)
+    elif args.cmd == "verify":
+        ok = cmd_verify(full=args.full)
+        if not ok:
+            sys.exit(1)
+    elif args.cmd == "unpack":
+        cmd_unpack(Path(args.out) if args.out else None)
     elif args.cmd == "purge-vault":
         cmd_purge_vault(keep_modules=not args.all)
     elif args.cmd == "restore":
-        cmd_restore(force=args.force)
+        cmd_restore(force=args.force, from_paks=args.from_paks)
     elif args.cmd == "status":
         cmd_status()

@@ -65,20 +65,21 @@ Parchea la IAT de `KERNEL32.dll` en `ShooterGame.exe`:
 
 ---
 
-## 4. Resolución automática de RVAs desde `ShooterGame.pdb`
+## 4. Utilidades compartidas (`turbo/win32_utils.py`) y perfiles de hardware
 
-En [turbo/turbo_manager.py](file:///c:/Users/Ferale/Documents/antigravity/ARK/turbo/turbo_manager.py), `resolve_ue4_hook_rvas()` usa `dbghelp.dll` y `capstone`:
-- Resuelve directamente `UEngine::LoadMap` y `GObjLoaded`.
-- Localiza el `lea rcx, [rip + disp32]` hacia `GObjLoaded` dentro de `ULinkerLoad::Preload` para encontrar `TArray::Add`, y dentro de `ULinkerLoad::CreateExport` para encontrar `TArray::AddUniqueImpl` (verificando que las instrucciones robadas `>= 14` bytes no contengan saltos ni operandos relativos a `RIP`).
-- El resultado y la firma PE (`exe_sig`) se guardan en `turbo/turbo_manifest.json` y se vuelcan en `turbo/ark_turbo.cfg`.
+[turbo/win32_utils.py](file:///c:/Users/Ferale/Documents/antigravity/ARK/turbo/win32_utils.py) centraliza para `turbo_manager.py` y `profiler/ark_profiler.py`:
+- **Resolución PDB (`resolve_ue4_turbo_hooks`, `resolve_symbols_from_pdb`)** usando `dbghelp.dll` y `capstone`: resuelve `UEngine::LoadMap`, `GObjLoaded`, `TArray::Add` (vía `ULinkerLoad::Preload`) y `TArray::AddUniqueImpl` (vía `ULinkerLoad::CreateExport`), validando que las instrucciones robadas `>= 14` bytes no contengan saltos ni operandos relativos a `RIP`.
+- **Inyección segura (`launch_and_inject_dll`)**: lanza en `CREATE_SUSPENDED`, inyecta la DLL, comprueba `WaitForSingleObject`, libera la memoria remota con `VirtualFreeEx` y termina el proceso suspendido ante cualquier error.
+- **Detección automática de hardware (`detect_hardware_profile`)**: lee RAM total (`psutil`) y VRAM dedicada de 64 bits (soporta GPUs `> 4 GB` vía registro de Windows) para calibrar automáticamente `PoolSize` en `ini_tuner.py` y decidir si activar `-lowmemory` / `-nomansky` al lanzar.
 
 ---
 
 ## 5. Grafo de dependencias UE4 (`turbo/ue4_deps.py`)
 
-- Siembra con `PrimalEarth/`, `Maps/TheIslandSubMaps/`, `Maps/TheIsland_SharedAssets/`, carpetas core de `Content/` y la última traza del profiler si existe.
-- Camina por oleadas BFS extrayendo referencias `/Game/...` y guarda rutas relativas a `ARK_ROOT` en `turbo/theisland_closure.json` para portabilidad entre equipos.
+- Parsea la cabecera binaria real de paquetes UE4 (`FPackageFileSummary` incluyendo `CustomVersionContainer`, `NameTable` e `ImportMap`) con dos modos:
+  - `--mode full` (por defecto, seguro): `NameTable` completa + escaneo en streaming de `SeekFreeContent` para capturar referencias blandas dinámicas.
+  - `--mode imports`: únicamente dependencias duras del `ImportMap` (mucho más rápido y delgado para pruebas).
+- Soporta múltiples mapas (`--map TheIsland|Ragnarok|TheCenter|Valguero|CrystalIsles|LostIsland|FjordurOfficial|...`) y guarda rutas relativas a `ARK_ROOT` en `turbo/<mapa>_closure.json`.
 - **Puntos clave**:
-  - Archivos en `SeekFreeContent` (como `BASE_ExtraResourcesContainer_2..5.uasset` o `PrimalGameData_BP.uasset`) tienen cabeceras grandes y referencias en cuerpo; se escanean en streaming por bloques de `8 MB`.
   - Se incluyen `Mods/*` oficiales (`Ragnarok`, `TheCenter`, `CrystalIsles`, `Valguero`, `LostIsland`, `FjordurOfficial`) porque `BASE_ExtraResourcesContainer_*` importa assets compartidos desde ahí (como `Buff_Frozen.uasset`). `turbo_manager.py` conserva automáticamente esos assets compartidos en `core_shared_extra.arkpak` mientras archiva el resto de cada mapa oficial en `modules_raw/mod_*`.
   - `ShooterGame/SeekFreeContent/Maps/Abyss/Aquatica.umap` debe conservarse activo porque materiales/texturas compartidas cargan bulk data (`FUntypedBulkData::LoadDataIntoMemory`) desde ese paquete al iniciar *The Island*.

@@ -5,6 +5,7 @@ from pathlib import Path
 TURBO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TURBO_DIR))
 from paths import detect_ark_root, get_default_vault_root
+from win32_utils import detect_hardware_profile
 
 ARK_ROOT = detect_ark_root()
 CFG_DIR = ARK_ROOT / "ShooterGame" / "Saved" / "Config" / "WindowsNoEditor"
@@ -65,13 +66,27 @@ def upsert_ini_section(path: Path, section: str, kv: dict[str, str]):
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
-def apply_turbo_ini(vram_gb: int = 4, reduce_stutters: bool = True):
+def apply_turbo_ini(vram_gb: float | None = None, reduce_stutters: bool | None = None):
     """Apply hardware-calibrated INI optimizations for faster loading & fewer freezes."""
+    hw = detect_hardware_profile()
+    if vram_gb is None:
+        vram_gb = float(hw["vram_gb"])
+    if reduce_stutters is None:
+        reduce_stutters = (vram_gb <= 6.0)
+
     backup_configs()
     engine_ini = CFG_DIR / "Engine.ini"
     gus_ini = CFG_DIR / "GameUserSettings.ini"
 
-    pool_mb = 2400 if vram_gb <= 4 else 4000
+    if vram_gb <= 4.5:
+        pool_mb = 2400
+    elif vram_gb <= 6.5:
+        pool_mb = 3600
+    elif vram_gb <= 8.5:
+        pool_mb = 4800
+    else:
+        pool_mb = 6144
+
     upsert_ini_section(engine_ini, "[/Script/Engine.Engine]", {
         "AsyncLoadingTimeLimit": "18.000000",
         "bAsyncLoadingUseFullTimeLimit": "False",
@@ -100,7 +115,11 @@ def apply_turbo_ini(vram_gb: int = 4, reduce_stutters: bool = True):
             "bUseDistanceFieldAmbientOcclusion": "False",
             "TrueSkyQuality": "0.000000",
         })
-    print(f"[INI] Applied TurboSlim Engine/Streaming tuning (PoolSize={pool_mb}MB, AsyncLoadingTimeLimit=18ms).")
+    print(
+        f"[INI] Applied TurboSlim Engine/Streaming tuning "
+        f"(GPU={hw['gpu_name']}, VRAM={vram_gb:.1f}GB -> PoolSize={pool_mb}MB, "
+        f"AsyncLoadingTimeLimit=18ms, reduce_stutters={reduce_stutters})."
+    )
 
 
 def restore_ini():
@@ -112,4 +131,4 @@ def restore_ini():
 
 
 if __name__ == "__main__":
-    apply_turbo_ini(vram_gb=4, reduce_stutters=True)
+    apply_turbo_ini()

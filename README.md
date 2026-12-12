@@ -94,12 +94,19 @@ $env:ARK_VAULT   = "C:\Program Files (x86)\Steam\steamapps\common\ARK_Vault"
   # Desactivarlo de nuevo para recuperar espacio
   .\.venv\Scripts\python.exe turbo\turbo_manager.py disable mod_Ragnarok
 
+  # Verificar integridad completa bloque por bloque de los .arkpak activos (antes de purgar el Vault)
+  .\.venv\Scripts\python.exe turbo\turbo_manager.py verify --full
+
   # Liberar el backup temporal del Vault tras comprobar que el juego funciona bien
   # (mantiene los módulos inactivos para reactivar mapas después)
   .\.venv\Scripts\python.exe turbo\turbo_manager.py purge-vault
 
-  # Restaurar ARK 100% a su estado original Vanilla (mientras exista raw_backup en el Vault)
+  # Restaurar ARK a su estado original Vanilla (o reconstruir desde los .arkpak con --from-paks si ya purgaste el Vault)
   .\.venv\Scripts\python.exe turbo\turbo_manager.py restore
+  .\.venv\Scripts\python.exe turbo\turbo_manager.py restore --from-paks
+
+  # Desempaquetar manualmente todos los .arkpak activos a archivos sueltos
+  .\.venv\Scripts\python.exe turbo\turbo_manager.py unpack --out D:\ARK_Extraido
   ```
 
 ### Flujo Git recomendado al desarrollar desde otro PC
@@ -122,10 +129,11 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `setup.ps1` / `build.ps1` | Crea `.venv`, instala paquetes Python y compila las DLLs nativas con `ziglang`. |
 | `requirements.txt` | Dependencias Python (`pefile`, `psutil`, `capstone`, `ziglang`). |
 | `turbo/paths.py` | Autodetección de Steam/ARK y rutas por defecto en un solo disco (con overrides por env/manifiesto). |
-| `turbo/ark_turbo.c` | Código fuente C del VFS Zstd, caché LRU, `VFS_STRICT`, validación PE `EXE_SIG` y hooks x64 (`GObjLoaded`, `LoadMap`). |
-| `turbo/arkpak.py` | Empaquetador y verificador del formato contenedor `.arkpak` v1 con Zstd. |
-| `turbo/ue4_deps.py` | Escáner de dependencias BFS sobre `/Game/...` para calcular qué DLCs/mods necesita The Island. |
-| `turbo/turbo_manager.py` | Orquestador CLI: `optimize`, `launch`, `enable`, `disable`, `purge-vault`, `restore`, `status` y resolución PDB. |
+| `turbo/win32_utils.py` | Utilidades compartidas Win32/PE/PDB (`dbghelp`, inyección segura de DLL y detección automática de RAM/VRAM). |
+| `turbo/ark_turbo.c` | Código fuente C del VFS Zstd, caché CLOCK $O(1)$, `ZSTD_DCtx` TLS, `VFS_STRICT`, validación PE `EXE_SIG` y hooks x64 (`GObjLoaded`, `LoadMap`). |
+| `turbo/arkpak.py` | Empaquetador, verificador (`sample`/`full`) y extractor (`unpack`) del formato `.arkpak` v1 con Zstd (stdlib 3.14+ o fallback `zstandard`). |
+| `turbo/ue4_deps.py` | Escáner de dependencias UE4 (`NameTable` + `ImportMap` real) multimapa (`--map`, `--mode full|imports`). |
+| `turbo/turbo_manager.py` | Orquestador CLI: `optimize`, `launch`, `enable`, `disable`, `verify`, `unpack`, `purge-vault`, `restore`, `status`. |
 | `turbo/turbo_gui.py` | Interfaz gráfica Tkinter oscura para gestionar todo con botones. |
 | `turbo/ini_tuner.py` | Ajusta `Engine.ini` y `GameUserSettings.ini` (con copia previa en `<ARK_Vault>/backup_configs`). |
 | `turbo/test_vfs.py` | Test automatizado byte a byte de `arkpak.py` + `ark_turbo.dll`. |

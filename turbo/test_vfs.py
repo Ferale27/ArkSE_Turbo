@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from arkpak import build_arkpak, verify_arkpak_sample
+from arkpak import build_arkpak, verify_arkpak_sample, verify_arkpak_full, unpack_arkpak
 
 
 def run_vfs_test():
@@ -40,6 +40,17 @@ def run_vfs_test():
         pak_base = tmp / "base.arkpak"
         build_arkpak([f_small1, f_small2, f_large, f_empty], root, pak_base, zstd_level=6, workers=2)
         assert verify_arkpak_sample(pak_base, sample_count=10)
+        full_info = verify_arkpak_full(pak_base, workers=2)
+        assert full_info["files"] == 4 and full_info["blocks"] >= 70
+
+        # Round-trip unpack verification (byte-for-byte on solid, multi-block, and 0-byte files!)
+        unpack_dir = tmp / "unpacked"
+        unp_info = unpack_arkpak(pak_base, unpack_dir)
+        assert unp_info["files"] == 4
+        assert (unpack_dir / "shootergame/content/primalearth/dinos/small1.uasset").read_bytes() == d_small1_v1
+        assert (unpack_dir / "shootergame/content/primalearth/dinos/small2.uasset").read_bytes() == d_small2
+        assert (unpack_dir / "shootergame/content/primalearth/dinos/largebundle.uasset").read_bytes() == d_large
+        assert (unpack_dir / "shootergame/content/primalearth/dinos/empty.uasset").read_bytes() == b""
 
         # Override pak (last-pak-wins): replaces Small1.uasset
         f_small1.write_bytes(d_small1_v2)
