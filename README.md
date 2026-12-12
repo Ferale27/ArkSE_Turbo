@@ -12,8 +12,8 @@ Su objetivo es **reducir drásticamente el espacio en disco** (de `~170 GB` a **
 | :--- | :--- | :--- |
 | **Tamaño activo para The Island** | `170.51 GB` (`150,895` archivos) | **`26.69 GB`** (`0.55 GB` base + `26.14 GB` en `.arkpak` Zstd-9/12) |
 | **Carga Menú Principal (`LoadMap`)** | varios segundos / freezes I/O | **`0.76–1.20 s`** (`~3–5 s` arranque total) |
-| **Carga de The Island (`LoadMap`)** | `> 244 s` incompleta | **`8.09 s`** (`1.27 s` VFS I/O con read-ahead + prefetcher paralelo) |
-| **Precarga global (`PrimalGameData`)** | bloqueos de minutos | **`~56–60 s`** (`VFS_ReadFile` reducido `-34%` con caché `384 MB`) |
+| **Carga de The Island (`LoadMap`)** | `> 244 s` incompleta | **`8.09–8.40 s`** (`~70 s` hasta entrar a jugar, `0.92 s` vuelta al menú) |
+| **Precarga global (`PrimalGameData`)** | bloqueos de minutos | **`55.39 s`** (`VFS_ReadFile` reducido **`-65%`** hasta **`7.23 s`**, **`92.5%`** cache hit) |
 | **Búsqueda de archivos ausentes** | `165,707` llamadas `GetFileAttributes` (`70.3 s`) | **`0 s`** (índice hash en RAM, `VFS_STRICT=1`) |
 | **Registro `GObjLoaded` (`473k` objetos)** | Escaneo lineal $O(N^2)$ (congelaba >3 min) | **Tabla hash $O(1)$** (milisegundos) |
 | **Pantalla de carga nativa** | Barra `200 px` en bucle sin progreso real | **Barra `760 px` con %, archivos, GB y ETA reales** |
@@ -37,7 +37,7 @@ Por defecto, **ARK TurboSlim funciona completamente dentro de un único disco** 
 2. **Recorta basura innecesaria**: aparta al Vault los shaders DX10 (`*.sm4`), vídeos pregrabados (`Movies/`), binarios de servidor/PDBs de desarrollo (`ShooterGameServer.*`), idiomas distintos de `es`/`en` y `PGARK`.
 3. **Empaqueta y reempaqueta en `.arkpak` Zstd (`turbo/arkpak.py`)**: agrupa los archivos pequeños en bloques sólidos de `256 KB` comprimidos con Zstd (`repack-hot` reordena *Hot-First* según el acceso real grabado en `turbo/vfs_accessed.txt` con Zstd-9/12 y separa opcionalmente los DLC fríos nunca abiertos al módulo reactivable `dlc_cold_assets`).
 4. **Inyecta `ark_turbo.dll` al arrancar (`turbo/ark_turbo.c`)**:
-   - Intercepta Win32 I/O (`CreateFileW/A`, `ReadFile`, `GetFileAttributesW/ExW`, `FindFirstFileW/ExW`, etc.) para servir todo desde los `.arkpak` mediante caché CLOCK $O(1)$ (`384 MB` auto en `>=12 GB` RAM, `256 MB` si no), `ZSTD_DCtx` por hilo, `ReadFile(FILE_ATTRIBUTE_NORMAL)` con *read-ahead* nativo de Windows en 4 carriles paralelos y prefetcher secuencial de 2 workers a nivel de pak.
+   - Intercepta Win32 I/O (`CreateFileW/A`, `ReadFile`, `GetFileAttributesW/ExW`, `FindFirstFileW/ExW`, etc.) para servir todo desde los `.arkpak` mediante caché CLOCK $O(1)$ dimensionada según RAM (`256 MB` en `<22 GB` RAM para evitar paginación, `384 MB` en `>=22 GB`, `512 MB` en `>=30 GB`), `ZSTD_DCtx` por hilo, `ReadFile(FILE_ATTRIBUTE_NORMAL)` con *read-ahead* nativo de Windows en 4 carriles paralelos y prefetcher predictivo de 2 workers guiado por `turbo/vfs_accessed.txt`.
    - Valida la firma PE (`EXE_SIG`) de `ShooterGame.exe` antes de activar los hooks resueltos desde `ShooterGame.pdb`: aceleración $O(1)$ de `GObjLoaded`, telemetría de `UEngine::LoadMap`, micro-profiler CPU opcional (`--profile-cpu`) y **pantalla de carga nativa mejorada** (barra ampliada a `760 px` con progreso real `0–100%`, archivos, GB y ETA autocalibrados).
 5. **Perfiles gráficos/FPS verificados (`turbo/ini_tuner.py`)**: aplica `Scalability.ini` + `Engine.ini` (`balanced` | `quality` | `performance`) usando exclusivamente CVars verificados en `ShooterGame.exe` (TAA nítido, AF×16, `ViewDistanceScale` optimizado y sin CVars placebo ni inestables en UE 4.5).
 6. **Arquitectura modular**: puedes activar/desactivar otros mapas oficiales (`mod_Ragnarok`, `mod_TheCenter`, `mod_Valguero`, `mod_CrystalIsles`, `mod_LostIsland`, `mod_FjordurOfficial`), `dlc_cold_assets` o mods de Workshop en cualquier momento.

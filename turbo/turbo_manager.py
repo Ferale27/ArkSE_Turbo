@@ -184,7 +184,12 @@ def get_dir_size(p: Path, exclude: Path | None = None) -> int:
 
 def default_cache_mb_for_hw(hw: dict | None = None) -> int:
     hw = hw or detect_hardware_profile()
-    return 384 if float(hw.get("ram_gb", 0.0)) >= 12.0 else 256
+    ram = float(hw.get("ram_gb", 0.0))
+    if ram >= 30.0:
+        return 512
+    if ram >= 22.0:
+        return 384
+    return 256
 
 
 def write_turbo_cfg(

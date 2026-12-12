@@ -190,13 +190,23 @@ static volatile LONG    g_open_seq_counter = 0;
 static LONG             g_last_dumped_seq = 0;
 static SRWLOCK          g_access_dump_lock = SRWLOCK_INIT;
 
-// Background Multi-Thread Pak-Level Sequential Block Prefetcher (lazily started outside DllMain)
-#define PREFETCH_Q_CAP   128
-#define PREFETCH_WORKERS 2
+// Background Multi-Thread Prefetcher (Two-Cursor Guided by vfs_accessed.txt + Intra-File / Pak-Level Fallback)
+#define PREFETCH_Q_CAP         512
+#define PREFETCH_WORKERS       2
+#define PRED_OPEN_LOOKAHEAD    32
+#define PRED_READ_LOOKAHEAD    24
+#define PRED_MAX_BURST_BLKS    96
+
 typedef struct {
     uint32_t pak_id;
     uint32_t blk_idx;
 } PrefetchItem;
+
+typedef struct {
+    uint32_t file_idx;
+    uint16_t hdr_blocks;   // Pass-1 CreateFileW: header block(s) only (1-2)
+    uint16_t body_blocks;  // Pass-2 Preload ReadFile: body blocks proportional to bytes_read (1-8)
+} PredSeqEntry;
 
 static PrefetchItem  g_prefetch_q[PREFETCH_Q_CAP];
 static uint32_t      g_prefetch_head = 0;
@@ -205,6 +215,12 @@ static SRWLOCK       g_prefetch_lock = SRWLOCK_INIT;
 static HANDLE        g_prefetch_sem = NULL;
 static volatile LONG g_prefetch_started = 0;
 static volatile LONG g_prefetch_stop = 0;
+
+static PredSeqEntry* g_pred_seq = NULL;
+static uint32_t      g_pred_seq_count = 0;
+static int32_t*      g_file_to_pred = NULL;
+static uint32_t      g_pred_open_cursor = 0;
+static uint32_t      g_pred_read_cursor = 0;
 
 // Stats
 static LARGE_INTEGER g_qpc_freq, g_qpc_start;
@@ -978,11 +994,7 @@ static DWORD WINAPI prefetch_worker(LPVOID arg) {
     return 0;
 }
 
-static void prefetch_enqueue_range(uint32_t pak_id, uint32_t start_blk, uint32_t count) {
-    if (!g_prefetch_enabled || count == 0 || InterlockedCompareExchange(&g_prefetch_stop, 0, 0)) return;
-    MountedPak* mp = &g_paks[pak_id];
-    if (start_blk >= mp->num_blocks) return;
-
+static void ensure_prefetch_workers_started(void) {
     if (InterlockedCompareExchange(&g_prefetch_started, 1, 0) == 0) {
         g_prefetch_sem = CreateSemaphoreW(NULL, 0, PREFETCH_Q_CAP, NULL);
         if (g_prefetch_sem) {
@@ -995,23 +1007,44 @@ static void prefetch_enqueue_range(uint32_t pak_id, uint32_t start_blk, uint32_t
             }
         }
     }
+}
+
+static void prefetch_enqueue_items(const PrefetchItem* items, uint32_t count) {
+    if (!g_prefetch_enabled || count == 0 || InterlockedCompareExchange(&g_prefetch_stop, 0, 0)) return;
+    ensure_prefetch_workers_started();
     if (!g_prefetch_sem) return;
+
+    // Filter out blocks already resident in g_cache in one shared pass (never nesting locks)
+    PrefetchItem miss[PRED_MAX_BURST_BLKS];
+    uint32_t nmiss = 0;
+    if (count > PRED_MAX_BURST_BLKS) count = PRED_MAX_BURST_BLKS;
+    AcquireSRWLockShared(&g_cache_lock);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t pid = items[i].pak_id;
+        uint32_t blk = items[i].blk_idx;
+        if (pid >= g_num_paks || blk >= g_paks[pid].num_blocks) continue;
+        uint64_t key = ((uint64_t)pid << 32) | (uint64_t)blk;
+        if (cache_ht_find_slot(key) < 0) {
+            miss[nmiss++] = items[i];
+        }
+    }
+    ReleaseSRWLockShared(&g_cache_lock);
+    if (nmiss == 0) return;
 
     LONG pushed = 0;
     AcquireSRWLockExclusive(&g_prefetch_lock);
-    for (uint32_t k = 0; k < count; k++) {
-        uint32_t b = start_blk + k;
-        if (b >= mp->num_blocks) break;
-        // Skip if already queued
+    for (uint32_t i = 0; i < nmiss; i++) {
+        uint32_t pid = miss[i].pak_id;
+        uint32_t blk = miss[i].blk_idx;
         bool dup = false;
         for (uint32_t qi = g_prefetch_head; qi != g_prefetch_tail; qi = (qi + 1) % PREFETCH_Q_CAP) {
-            if (g_prefetch_q[qi].pak_id == pak_id && g_prefetch_q[qi].blk_idx == b) { dup = true; break; }
+            if (g_prefetch_q[qi].pak_id == pid && g_prefetch_q[qi].blk_idx == blk) { dup = true; break; }
         }
         if (dup) continue;
         uint32_t next_tail = (g_prefetch_tail + 1) % PREFETCH_Q_CAP;
         if (next_tail == g_prefetch_head) break;
-        g_prefetch_q[g_prefetch_tail].pak_id = pak_id;
-        g_prefetch_q[g_prefetch_tail].blk_idx = b;
+        g_prefetch_q[g_prefetch_tail].pak_id = pid;
+        g_prefetch_q[g_prefetch_tail].blk_idx = blk;
         g_prefetch_tail = next_tail;
         pushed++;
     }
@@ -1019,8 +1052,157 @@ static void prefetch_enqueue_range(uint32_t pak_id, uint32_t start_blk, uint32_t
     if (pushed > 0) ReleaseSemaphore(g_prefetch_sem, pushed, NULL);
 }
 
+static void prefetch_enqueue_range(uint32_t pak_id, uint32_t start_blk, uint32_t count) {
+    if (!g_prefetch_enabled || count == 0 || pak_id >= g_num_paks) return;
+    MountedPak* mp = &g_paks[pak_id];
+    if (start_blk >= mp->num_blocks) return;
+    PrefetchItem tmp[16];
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < count && n < 16; k++) {
+        uint32_t b = start_blk + k;
+        if (b >= mp->num_blocks) break;
+        tmp[n].pak_id = pak_id;
+        tmp[n].blk_idx = b;
+        n++;
+    }
+    if (n > 0) prefetch_enqueue_items(tmp, n);
+}
+
+static void load_guided_prefetch_sequence(void) {
+    if (!g_prefetch_enabled || !g_access_log_path[0] || g_vfs.count == 0) return;
+    HANDLE hf = CreateFileW(g_access_log_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    int32_t* f2p = (int32_t*)malloc(g_vfs.count * sizeof(int32_t));
+    PredSeqEntry* seq = (PredSeqEntry*)malloc(g_vfs.count * sizeof(PredSeqEntry));
+    char* io_buf = (char*)malloc(65536);
+    if (!f2p || !seq || !io_buf) {
+        free(f2p); free(seq); free(io_buf);
+        CloseHandle(hf);
+        return;
+    }
+    for (size_t i = 0; i < g_vfs.count; i++) f2p[i] = -1;
+
+    uint32_t cnt = 0;
+    uint64_t total_pred_blks = 0;
+    char line[1024];
+    size_t lpos = 0;
+    DWORD nr = 0;
+
+    while (ReadFile(hf, io_buf, 65536, &nr, NULL) && nr > 0) {
+        for (DWORD i = 0; i < nr; i++) {
+            char c = io_buf[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                line[lpos] = 0;
+                if (lpos > 0 && line[0] != '#') {
+                    // Format: seq\tbytes_read\traw_size\trel_path
+                    char* t1 = strchr(line, '\t');
+                    char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+                    char* t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+                    if (t1 && t2 && t3 && t3[1]) {
+                        uint64_t bytes_read = _strtoui64(t1 + 1, NULL, 10);
+                        const char* rel = t3 + 1;
+                        int32_t fidx = vfs_find_file(rel, fnv1a_64(rel));
+                        if (fidx >= 0 && (size_t)fidx < g_vfs.count && f2p[fidx] < 0 && cnt < g_vfs.count) {
+                            VfsFile* vf = &g_vfs.files[fidx];
+                            MountedPak* mp = &g_paks[vf->pak_id];
+                            uint32_t bsz = mp->block_size ? mp->block_size : BLOCK_SIZE_STD;
+                            uint32_t nblk = (uint32_t)((vf->off_in_block + vf->raw_size + bsz - 1ULL) / bsz);
+                            if (nblk == 0) nblk = 1;
+                            uint32_t hdr_b = 1;
+                            if (vf->raw_size < bsz && nblk > 1) hdr_b = 2;
+                            uint32_t body_b = 1;
+                            if (vf->raw_size < bsz) {
+                                body_b = nblk;
+                            } else if (bytes_read * 4ULL >= vf->raw_size * 3ULL) {
+                                body_b = (nblk < 8U) ? nblk : 8U;
+                            } else {
+                                uint32_t rb = (uint32_t)((vf->off_in_block + bytes_read + bsz - 1ULL) / bsz);
+                                body_b = (rb < 1U) ? 1U : ((rb > 2U) ? 2U : rb);
+                                if (body_b > nblk) body_b = nblk;
+                            }
+                            f2p[fidx] = (int32_t)cnt;
+                            seq[cnt].file_idx = (uint32_t)fidx;
+                            seq[cnt].hdr_blocks = (uint16_t)hdr_b;
+                            seq[cnt].body_blocks = (uint16_t)body_b;
+                            cnt++;
+                            total_pred_blks += body_b;
+                        }
+                    }
+                }
+                lpos = 0;
+            } else if (lpos + 1 < sizeof(line)) {
+                line[lpos++] = c;
+            }
+        }
+    }
+    free(io_buf);
+    CloseHandle(hf);
+
+    if (cnt >= 16) {
+        g_file_to_pred = f2p;
+        g_pred_seq = seq;
+        g_pred_seq_count = cnt;
+        g_pred_open_cursor = 0;
+        g_pred_read_cursor = 0;
+        write_log("[PREFETCH] Guided 2-cursor sequence loaded: %u files (%llu body blocks)\n",
+                  cnt, (unsigned long long)total_pred_blks);
+    } else {
+        free(f2p);
+        free(seq);
+    }
+}
+
+static void prefetch_guided_advance(uint32_t file_idx, bool is_body_read) {
+    if (!g_prefetch_enabled || g_pred_seq_count == 0 || !g_file_to_pred || file_idx >= g_vfs.count) return;
+    int32_t pos = g_file_to_pred[file_idx];
+    if (pos < 0) return;
+
+    uint32_t upos = (uint32_t)pos;
+    uint32_t ahead = is_body_read ? PRED_READ_LOOKAHEAD : PRED_OPEN_LOOKAHEAD;
+    uint32_t target = upos + ahead;
+    if (target > g_pred_seq_count) target = g_pred_seq_count;
+
+    PrefetchItem cand[PRED_MAX_BURST_BLKS];
+    uint32_t ncand = 0;
+    uint32_t last_pid = UINT32_MAX, last_blk = UINT32_MAX;
+
+    AcquireSRWLockExclusive(&g_prefetch_lock);
+    uint32_t* pcur = is_body_read ? &g_pred_read_cursor : &g_pred_open_cursor;
+    uint32_t start = *pcur;
+    if (start == 0 || upos > start + 192U || upos + 192U < start) {
+        start = upos;
+    } else if (target <= start) {
+        ReleaseSRWLockExclusive(&g_prefetch_lock);
+        return;
+    }
+    uint32_t cur = start;
+    while (cur < target && ncand < PRED_MAX_BURST_BLKS) {
+        PredSeqEntry e = g_pred_seq[cur];
+        VfsFile* vf = &g_vfs.files[e.file_idx];
+        uint32_t pid = vf->pak_id;
+        uint32_t nb = is_body_read ? (uint32_t)e.body_blocks : (uint32_t)e.hdr_blocks;
+        for (uint32_t k = 0; k < nb && ncand < PRED_MAX_BURST_BLKS; k++) {
+            uint32_t b = vf->first_block + k;
+            if (pid == last_pid && b == last_blk) continue;
+            cand[ncand].pak_id = pid;
+            cand[ncand].blk_idx = b;
+            ncand++;
+            last_pid = pid;
+            last_blk = b;
+        }
+        cur++;
+    }
+    *pcur = cur;
+    ReleaseSRWLockExclusive(&g_prefetch_lock);
+
+    if (ncand > 0) prefetch_enqueue_items(cand, ncand);
+}
+
 static void prefetch_note_pak_block(uint32_t pak_id, uint32_t block_idx) {
-    if (!g_prefetch_enabled) return;
+    if (!g_prefetch_enabled || g_pred_seq_count > 0) return;
     MountedPak* mp = &g_paks[pak_id];
     LONG prev = InterlockedExchange(&mp->pf_last_blk, (LONG)block_idx);
     if (prev == (LONG)block_idx) return;
@@ -1124,6 +1306,7 @@ static HANDLE alloc_vhandle(uint32_t file_idx) {
         LONG seq = InterlockedIncrement(&g_open_seq_counter);
         InterlockedCompareExchange(&g_file_open_seq[file_idx], seq, 0);
     }
+    prefetch_guided_advance(file_idx, false);
     return (HANDLE)(uintptr_t)(VHANDLE_TAG | (idx + 1));
 }
 
@@ -1276,6 +1459,8 @@ static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
         uint32_t want = (uint32_t)(avail < nNumberOfBytesToRead ? avail : nNumberOfBytesToRead);
         uint8_t* dst = (uint8_t*)lpBuffer;
 
+        uint32_t file_last_blk = vf->first_block + (uint32_t)((vf->off_in_block + vf->raw_size - 1ULL) / mp->block_size);
+        uint32_t last_blk_read = vf->first_block;
         while (total_read < want) {
             uint64_t abs_off = (uint64_t)vf->off_in_block + offset + total_read;
             uint32_t blk_idx = vf->first_block + (uint32_t)(abs_off / mp->block_size);
@@ -1289,7 +1474,17 @@ static BOOL WINAPI hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
                 SetLastError(ERROR_READ_FAULT);
                 return FALSE;
             }
+            last_blk_read = blk_idx;
             total_read += chunk;
+        }
+        if (g_pred_seq_count > 0) {
+            if (offset > 0 || want >= 16384) {
+                prefetch_guided_advance(file_idx, true);
+            }
+            if (last_blk_read > vf->first_block && last_blk_read < file_last_blk) {
+                uint32_t rem_blks = file_last_blk - last_blk_read;
+                prefetch_enqueue_range(vf->pak_id, last_blk_read + 1, rem_blks < 6U ? rem_blks : 6U);
+            }
         }
         if (!lpOverlapped) vh->pos += total_read;
     }
@@ -2225,9 +2420,11 @@ static void calibrate_loading_screen_from_access_log(void) {
         buf[nr] = 0;
         if (first_chunk) {
             first_chunk = false;
+            const char* hp = buf;
+            if (nr >= 3 && (uint8_t)hp[0] == 0xEF && (uint8_t)hp[1] == 0xBB && (uint8_t)hp[2] == 0xBF) hp += 3;
             long pf = 0;
             double pmb = 0.0, mmb = 0.0;
-            if (sscanf(buf, "# preload_files=%ld preload_mb=%lf map_mb=%lf", &pf, &pmb, &mmb) == 3 &&
+            if (sscanf(hp, "# preload_files=%ld preload_mb=%lf map_mb=%lf", &pf, &pmb, &mmb) == 3 &&
                 pf >= 1000 && pmb >= 500.0) {
                 g_ls_exp_preload_files = (LONG)pf;
                 g_ls_exp_preload_mb = pmb;
@@ -2724,6 +2921,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
                       g_ls_exp_preload_files, g_ls_exp_preload_mb / 1024.0, g_ls_bar_patched);
         }
         mount_all_paks_and_build_index();
+        load_guided_prefetch_sequence();
         if (g_vfs_strict && g_ark_root_w[0]) init_physical_snapshot();
         patch_iat(GetModuleHandleW(NULL));
     } else if (fdwReason == DLL_THREAD_DETACH) {
